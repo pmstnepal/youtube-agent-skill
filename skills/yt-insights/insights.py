@@ -614,7 +614,9 @@ TASKS = {
     "daily": ("PMST insights daily", f'"{ME}" daily', HERE),
     "weekly": ("PMST insights weekly", f'"{ME}" report', HERE),
     "playlist": ("PMST playlist automation", "main.py", AUTOMATION),
+    "dashboard": ("PMST insights dashboard", f'"{ME}" serve', HERE),
 }
+PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"      # no console window - for the always-on dashboard
 
 def ps(script):
     import subprocess
@@ -623,19 +625,31 @@ def ps(script):
         raise RuntimeError(r.stderr.strip()[:300])
     return r.stdout
 
-def register(key, trigger_ps):
+def register(key, trigger_ps, exe=PY, limit="(New-TimeSpan -Hours 1)"):
+    """Battery flags: on a laptop Windows otherwise skips tasks on battery and kills them on unplug."""
     name, args, wd = TASKS[key]
-    ps(f"""$a = New-ScheduledTaskAction -Execute '{PY}' -Argument '{args.replace("'", "''")}' -WorkingDirectory '{wd}'
-$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
-Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger ({trigger_ps}) -Settings $s -Force | Out-Null""")
+    ps(f"""$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args.replace("'", "''")}' -WorkingDirectory '{wd}'
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit {limit} -MultipleInstances IgnoreNew `
+  -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger {trigger_ps} -Settings $s -Force | Out-Null""")
 
 def install_tasks():
-    """The three insights jobs. Times are this PC's local time."""
+    """The insights jobs and the always-on dashboard. Times are this PC's local time."""
     start = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:00")
-    register("track", f"New-ScheduledTaskTrigger -Once -At '{start}' -RepetitionInterval (New-TimeSpan -Hours 3)")
-    register("daily", "New-ScheduledTaskTrigger -Daily -At '04:00'")
-    register("weekly", "New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00'")
-    log("tasks: insights track / daily / weekly installed")
+    register("track", f"(New-ScheduledTaskTrigger -Once -At '{start}' -RepetitionInterval (New-TimeSpan -Hours 3))")
+    register("daily", "(New-ScheduledTaskTrigger -Daily -At '04:00')")
+    register("weekly", "(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00')")
+    install_dashboard()
+    log("tasks: insights track / daily / weekly / dashboard installed")
+
+def install_dashboard():
+    """Dashboard server: starts at logon, no window, and a 5-minute check restarts it if it died
+    (IgnoreNew makes the check a no-op while it is running; serve() also exits if the port is taken)."""
+    now_ = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:00")
+    register("dashboard", f"@((New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"), "
+                          f"(New-ScheduledTaskTrigger -Once -At '{now_}' -RepetitionInterval (New-TimeSpan -Minutes 5)))",
+             exe=PYW, limit="([TimeSpan]::Zero)")
+    ps(f"Start-ScheduledTask -TaskName '{TASKS['dashboard'][0]}'")
 
 def daily():
     collect()
@@ -670,7 +684,7 @@ def set_playlist_schedule(enabled, freq="weekly", at="01:15", days=("Wednesday",
             raise ValueError("bad time or days")
         trig = (f"New-ScheduledTaskTrigger -Daily -At '{at}'" if freq == "daily"
                 else f"New-ScheduledTaskTrigger -Weekly -DaysOfWeek {','.join(days)} -At '{at}'")
-        register("playlist", trig)
+        register("playlist", f"({trig})")
         ps(f"Enable-ScheduledTask -TaskName '{name}' | Out-Null")
     cfg = load("config.json", {}); cfg["playlist"] = {"enabled": enabled, "freq": freq, "at": at, "days": days}
     save("config.json", cfg)
@@ -832,7 +846,11 @@ def serve(port=8765):
                 return self.send(200 if run_job(name, fn) else 409, {"ok": True, "job": name})
             self.send(404, {"error": "not found"})
 
-    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    try:
+        srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    except OSError:
+        return                                  # already running (the 5-minute check, or dashboard.cmd) - nothing to do
+    log(f"dashboard: serving on http://127.0.0.1:{port}")
     print(f"dashboard: http://127.0.0.1:{port}", flush=True)
     srv.serve_forever()
 

@@ -38,10 +38,14 @@ $PY insights.py auth            # one-time browser sign-in (token: ~/.claude/you
 
 | Task | When | Does |
 |---|---|---|
+| PMST insights dashboard | at logon + a check every 5 min | the dashboard server, no window (`pythonw`); the check restarts it if it died and is a no-op while it runs |
 | PMST insights track | every 3 h | view snapshots of Shorts (ours + peers) in their first 72 h |
 | PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times) + apply approved proposals |
 | PMST insights weekly | Mon 07:00 | weekly report + new proposals |
 | PMST playlist automation | Wed + Sat 01:15 (= 12:00 NPT), changeable on the dashboard | `automation/main.py` playlist rebuild, ~2,700 units a run; runs before the 00:00 PT quota reset so it never squeezes upload batches |
+
+All tasks are registered with "start on battery / don't stop on battery" (this is a laptop) and wake the
+PC from sleep; they do not run while it is shut down. `install-tasks` re-registers all of them.
 
 ## Data - `data/insights/` (gitignored, JSON, hand-editable)
 
