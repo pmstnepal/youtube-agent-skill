@@ -2,7 +2,7 @@
 
     python insights.py auth        -> one-time browser sign-in (YouTube + YouTube Analytics, read + schedule)
     python insights.py collect     -> daily: our videos, our analytics, peer channels, comment times; purge > 30 days
-    python insights.py track       -> every 3 h: view snapshots of Shorts in their first 72 h (ours + peers)
+    python insights.py track       -> view snapshots of Shorts in their first 72 h (ours + peers); part of collect
     python insights.py plan        -> score slots, write proposals for the next HORIZON days
     python insights.py apply       -> move approved proposals on YouTube (videos.update publishAt)
     python insights.py report      -> weekly report (reports/<year>-W<week>.json) + plan
@@ -294,6 +294,7 @@ def collect():
     log(f"collect: {collect_comments(yt, vids, peers)} new comment times")
     purge()
     save("state.json", {**load("state.json", {}), "collected": iso(now())})
+    track()                                     # daily points at ~1/2/3 days; Analytics day 0 + 1 is the main 48 h measure
 
 def track():
     """Snapshot views of Shorts (ours + peers) in their first 72 h - the early-velocity curve."""
@@ -609,15 +610,14 @@ def report():
 # ---------------------------------------------------------------- scheduled jobs (Windows Task Scheduler)
 
 PY = f"{AUTOMATION}/venv/Scripts/python.exe"
+PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"     # no console window: scheduled jobs and the dashboard
 ME = os.path.join(HERE, "insights.py")
 # name: (task name, command line, working dir) - triggers are set in install_tasks / set_playlist_schedule
 TASKS = {
-    "track": ("PMST insights track", f'"{ME}" track', HERE),
     "daily": ("PMST insights daily", f'"{ME}" daily', HERE),
     "weekly": ("PMST insights weekly", f'"{ME}" report', HERE),
     "playlist": ("PMST playlist automation", "main.py", AUTOMATION),
 }
-PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"      # no console window - for the always-on dashboard
 
 def ps(script):
     import subprocess
@@ -626,7 +626,7 @@ def ps(script):
         raise RuntimeError(r.stderr.strip()[:300])
     return r.stdout
 
-def register(key, trigger_ps, exe=PY, limit="(New-TimeSpan -Hours 1)"):
+def register(key, trigger_ps, exe=PYW, limit="(New-TimeSpan -Hours 1)"):
     """Battery flags: on a laptop Windows otherwise skips tasks on battery and kills them on unplug."""
     name, args, wd = TASKS[key]
     ps(f"""$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args.replace("'", "''")}' -WorkingDirectory '{wd}'
@@ -635,12 +635,11 @@ $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeL
 Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger {trigger_ps} -Settings $s -Force | Out-Null""")
 
 def install_tasks():
-    """The insights jobs and the always-on dashboard. Times are this PC's local time."""
-    start = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:00")
-    register("track", f"(New-ScheduledTaskTrigger -Once -At '{start}' -RepetitionInterval (New-TimeSpan -Hours 3))")
+    """The insights jobs, run without a window (pythonw). Times are this PC's local time."""
+    ps("Unregister-ScheduledTask -TaskName 'PMST insights track' -Confirm:$false -ErrorAction SilentlyContinue")  # retired: folded into collect
     register("daily", "(New-ScheduledTaskTrigger -Daily -At '04:00')")
     register("weekly", "(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00')")
-    log("tasks: insights track / daily / weekly installed")
+    log("tasks: insights daily / weekly installed")
 
 # ---------------------------------------------------------------- dashboard launcher (desktop icon)
 
@@ -898,7 +897,7 @@ def serve(port=PORT):
                 except Exception as e:
                     return self.send(400, {"error": str(e)})
                 return self.send(200, {"ok": True})
-            jobs = {"/api/collect": ("collect", lambda: (collect(), track())), "/api/plan": ("plan", lambda: plan("dashboard")),
+            jobs = {"/api/collect": ("collect", collect), "/api/plan": ("plan", lambda: plan("dashboard")),
                     "/api/apply": ("apply", apply), "/api/report": ("report", report), "/api/auth": ("auth", auth),
                     "/api/playlist/run": ("playlist", run_playlist)}
             if self.path in jobs:

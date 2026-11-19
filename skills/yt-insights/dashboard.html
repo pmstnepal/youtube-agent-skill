@@ -227,7 +227,7 @@ a { color: var(--pos); }
   <section class="card span-6">
     <div class="row" style="justify-content:space-between">
       <div><h2>Scheduled jobs</h2><p class="sub">Windows Task Scheduler, this PC's local time. The PC must be on or asleep (not shut down).</p></div>
-      <button id="b-install" title="Register track (every 3 h), daily 04:00 (collect + apply), weekly Monday 07:00 (report)">Install insights jobs</button>
+      <button id="b-install" title="Register daily 04:00 (collect + apply) and weekly Monday 07:00 (report)">Install insights jobs</button>
     </div>
     <div class="scroll"><table id="tasks"></table></div>
     <h2 style="margin-top:16px">Job log</h2>
@@ -265,7 +265,7 @@ function hover(el, html) { el.addEventListener("mousemove", e => showTip(e, html
 
 function renderHeader() {
   const st = S.state || {}, j = S.jobs || {};
-  $("meta").textContent = `${S.channel.title || "PMST"} · ${fmt(S.channel.subs)} subscribers · collected ${ago(st.collected)} · tracked ${ago(st.tracked)}`
+  $("meta").textContent = `${S.channel.title || "PMST"} · ${fmt(S.channel.subs)} subscribers · collected ${ago(st.collected)}`
     + (j.running ? ` · running: ${j.running}…` : "") + (j.last ? ` · last job: ${j.last.job} ${j.last.ok ? "ok" : "FAILED"}` : "");
   const b = $("banner");
   if (!S.signed_in) { b.style.display = "block";
@@ -402,7 +402,7 @@ async function renderReport(week) {
   $("recs").innerHTML = r ? r.recommendations.map(x => `<li>${esc(x)}</li>`).join("") : "";
 }
 
-const TASK_LABEL = { track: "Insights: track (every 3 h)", daily: "Insights: collect + apply (daily)", weekly: "Insights: weekly report", playlist: "Playlist automation" };
+const TASK_LABEL = { daily: "Insights: collect + apply (daily)", weekly: "Insights: weekly report", playlist: "Playlist automation" };
 const local = iso => iso ? new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
 function renderTasks() {
   const t = S.tasks || {};

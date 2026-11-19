@@ -40,12 +40,11 @@ $PY insights.py auth            # one-time browser sign-in (token: ~/.claude/you
 
 | Task | When | Does |
 |---|---|---|
-| PMST insights track | every 3 h | view snapshots of Shorts (ours + peers) in their first 72 h |
-| PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times) + apply approved proposals |
+| PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times, snapshots of Shorts < 72 h old) + apply approved proposals |
 | PMST insights weekly | Mon 07:00 | weekly report + new proposals |
 | PMST playlist automation | Wed + Sat 01:15 (= 12:00 NPT), changeable on the dashboard | `automation/main.py` playlist rebuild, ~2,700 units a run; runs before the 00:00 PT quota reset so it never squeezes upload batches |
 
-All tasks are registered with "start on battery / don't stop on battery" (this is a laptop) and wake the
+All tasks run without a window (`pythonw`), are registered with "start on battery / don't stop on battery" (this is a laptop) and wake the
 PC from sleep; they do not run while it is shut down. `install-tasks` re-registers all of them.
 
 ## Data - `data/insights/` (gitignored, JSON, hand-editable)
@@ -57,7 +56,7 @@ PC from sleep; they do not run while it is shut down. `install-tasks` re-registe
 | `videos.json` | our videos: title, publishedAt / publishAt, privacy, Short?, song group, stats | no (refreshed daily) |
 | `analytics.json` | our channel: daily views/subs/watch time (56 d), countries, format split, per-video | no (refreshed daily) |
 | `first2.json` | first-two-days views per Short from Analytics (the backfill) | no |
-| `snapshots.jsonl` | 3-hourly view snapshots, first 72 h | no |
+| `snapshots.jsonl` | daily view snapshots of Shorts in their first 72 h | no |
 | `peer_snapshots.jsonl` | peer uploads with stats | no |
 | `comments.jsonl` | comment id + time + own/peer - the activity signal (no text, no author) | no |
 | `proposals.json` | schedule moves: pending / approved / applied / rejected / failed | dashboard |
