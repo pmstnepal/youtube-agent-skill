@@ -51,7 +51,7 @@ PC from sleep; they do not run while it is shut down. `install-tasks` re-registe
 
 | File | What | Edit by hand? |
 |---|---|---|
-| `config.json` | auto_approve, explore_rate, min_gain, max_moves_per_week, horizon_days, candidate `slots`, song `groups` regexes, playlist schedule | yes |
+| `config.json` | auto_approve, explore_rate, min_gain, max_moves_per_week, min_evidence, horizon_days, candidate `slots`, song `groups` regexes, playlist schedule | yes |
 | `channels.json` | similar channels tracked (id, title, group peer/reference, why, enabled) | yes, or dashboard |
 | `videos.json` | our videos: title, publishedAt / publishAt, privacy, Short?, song group, stats | no (refreshed daily) |
 | `analytics.json` | our channel: daily views/subs/watch time (56 d), countries, format split, per-video | no (refreshed daily) |
@@ -79,7 +79,9 @@ are re-fetched daily. Keep it that way - add new raw data only with the same pur
   (the song rotation is already in it) and are re-assigned to slot occurrences, at most one per day,
   maximising Σ slot value − min_gain per move (raised until ≤ max_moves_per_week). A share
   `explore_rate` of slots is valued by a Thompson sample instead of the mean, so slots with little
-  evidence get tested. Rejected proposals are never re-proposed.
+  evidence get tested. A slot with fewer than `min_evidence` (2) Shorts is valued at no more than
+  average unless it is the week's test - one festival Short must not move the schedule.
+  Rejected proposals are never re-proposed.
 - **Apply** re-checks each Short is still private, scheduled and > min_hours_ahead away, then
   `videos.update` publishAt, and updates the uploader's `result.json`.
 

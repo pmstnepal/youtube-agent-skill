@@ -46,6 +46,7 @@ DEFAULT_CONFIG = {
     "min_hours_ahead": 24,          # never touch a Short going public sooner than this
     "min_gain": 0.10,               # ln-units a move must win (0.10 ~ +10 % expected early views)
     "max_moves_per_week": 4,
+    "min_evidence": 2,              # Shorts a slot needs before the planner moves anything onto it (tests excepted)
     "prior_strength": 2.0,          # how many Shorts' worth the activity prior counts for
     "obs_sd": 0.6,                  # spread of a single Short's score
     "slots": [                      # candidate publish times, Nepal time
@@ -57,7 +58,7 @@ DEFAULT_CONFIG = {
     "groups": {                     # title regex -> song/series, so a song's strength is not credited to a slot
         "baini": "baini|selin", "garibi": "garibi", "mahasagar": "maha ?sagar|nima rumba",
         "kancha": "kancha", "9to5": "9 to 5", "prashant": "prashant", "askai": "asked ai|i asked",
-        "tihar": "tihar", "news": "ground stop|grounded|news update",
+        "tihar": "tihar|deusi|bhailo", "news": "ground stop|grounded|grounds|faa|news update",
     },
 }
 
@@ -431,7 +432,9 @@ def plan(reason="manual"):
     week = now().isocalendar()
     rng = random.Random(week[0] * 100 + week[1])
     explore = {s for s in sorted(table) if rng.random() < cfg["explore_rate"]}
-    value = {s: (rng.gauss(t["mean"], t["sd"]) if s in explore else t["mean"]) for s, t in table.items()}
+    # a slot with too little evidence is worth no more than "average" unless it is this week's test
+    value = {s: (rng.gauss(t["mean"], t["sd"]) if s in explore
+                 else t["mean"] if t["n"] >= cfg["min_evidence"] else min(t["mean"], 0.0)) for s, t in table.items()}
 
     def solve(penalty):
         """Order-preserving assignment, one Short per day, maximising slot value minus a cost per move."""
