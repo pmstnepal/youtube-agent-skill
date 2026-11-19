@@ -106,6 +106,7 @@ a { color: var(--pos); }
     <button id="b-collect" title="Fetch our videos, analytics, peers and comment times now">Collect now</button>
     <button id="b-plan" title="Re-score slots and write new proposals">Re-plan</button>
     <button id="b-report" title="Write this week's report">Weekly report</button>
+    <button id="b-refresh" title="Reload the data shown on this page">Refresh</button>
     <button id="b-theme" title="Switch light / dark">◐</button>
   </div>
 </header>
@@ -251,7 +252,9 @@ const ago = iso => { if (!iso) return "never"; const h = (Date.now() - new Date(
 const slotName = (id) => { const s = (S?.config.slots || []).find(x => x.id === id); return s ? `${s.day} ${s.npt}` : (id || "other"); };
 
 async function api(path, body) {
-  const r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-PMST": "1" }, body: JSON.stringify(body) });
+  let r;
+  try { r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-PMST": "1" }, body: JSON.stringify(body) }); }
+  catch (e) { alert("The dashboard server has stopped (it shuts down after 30 idle minutes). Double-click the PMST Insights icon to start it again."); throw e; }
   const j = await r.json().catch(() => ({}));
   if (!r.ok && r.status !== 409) alert(j.error || `Request failed (${r.status})`);
   return j;
@@ -464,7 +467,9 @@ $("b-install").onclick = async () => { await api("/api/tasks/install", {}); load
 $("b-theme").onclick = () => { const r = document.documentElement, dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   r.dataset.theme = dark ? "light" : "dark"; try { localStorage.setItem("pmst-theme", r.dataset.theme); } catch (e) {} };
 try { const t = localStorage.getItem("pmst-theme"); if (t) document.documentElement.dataset.theme = t; } catch (e) {}
-load(); setInterval(load, 60000);
+// no timed refresh: the page reloads on Refresh, after an action, and every 3 s only while a job it started runs
+$("b-refresh").onclick = load;
+load();
 </script>
 </body>
 </html>
