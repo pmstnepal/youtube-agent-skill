@@ -2,5 +2,14 @@ __pycache__/
 *.pyc
 .DS_Store
 
-# raw camera footage and analysis output - never commit
-footage/
+# raw camera footage and analysis output - never commit; the scripts and notes in it are tracked
+footage/**
+!footage/**/
+!footage/**/*.py
+!footage/**/*.md
+footage/personal/
+footage/**/out/
+footage/**/fx/
+
+# YouTube insights data (API data: 30-day retention, never commit)
+data/
