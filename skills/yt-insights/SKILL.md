@@ -1,0 +1,89 @@
+---
+name: yt-insights
+description: >-
+  Audience analytics and publish-time planning for PMST Nepal: when our audience and similar Nepali
+  music channels are active, how each Short did in its first 48 hours, which weekday/time slots work,
+  and proposals to move scheduled Shorts onto better slots (approve by hand or auto-approve). Also
+  runs and schedules the playlist automation. Use for "when should I publish", "best time", "schedule
+  the next Shorts", "how did the Shorts do", "audience activity", "weekly report", "competitors",
+  "similar channels", "playlist automation", or before picking publishAt dates for any new upload.
+---
+
+# yt-insights
+
+The channel's own memory of what timing works. A collector runs on a schedule, a small model scores
+publish slots, and a local dashboard shows the evidence and lets the owner approve schedule changes.
+
+**Before choosing a publish date for anything new, read the current slot table** (`insights.py status`
+or the dashboard) and use the top slots, keeping the rotation rules below. Do not re-derive "best time"
+from memory or one-off API calls.
+
+## Run it
+
+All commands use the automation venv (it has the Google client libraries):
+
+```bash
+PY=D:/pmst-services/automation/venv/Scripts/python.exe
+$PY insights.py serve           # dashboard -> http://127.0.0.1:8765  (or double-click dashboard.cmd)
+$PY insights.py status          # slot table + open proposals, no network
+$PY insights.py collect         # refresh everything now
+$PY insights.py plan            # re-plan proposals
+$PY insights.py apply           # push approved proposals to YouTube
+$PY insights.py report          # weekly report (also re-plans)
+$PY insights.py install-tasks   # (re)register the Windows tasks
+$PY insights.py auth            # one-time browser sign-in (token: ~/.claude/youtube/insights/token.json)
+```
+
+## Scheduled jobs (Windows Task Scheduler, PC local time)
+
+| Task | When | Does |
+|---|---|---|
+| PMST insights track | every 3 h | view snapshots of Shorts (ours + peers) in their first 72 h |
+| PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times) + apply approved proposals |
+| PMST insights weekly | Mon 07:00 | weekly report + new proposals |
+| PMST playlist automation | Wed + Sat 01:15 (= 12:00 NPT), changeable on the dashboard | `automation/main.py` playlist rebuild, ~2,700 units a run; runs before the 00:00 PT quota reset so it never squeezes upload batches |
+
+## Data - `data/insights/` (gitignored, JSON, hand-editable)
+
+| File | What | Edit by hand? |
+|---|---|---|
+| `config.json` | auto_approve, explore_rate, min_gain, max_moves_per_week, horizon_days, candidate `slots`, song `groups` regexes, playlist schedule | yes |
+| `channels.json` | similar channels tracked (id, title, group peer/reference, why, enabled) | yes, or dashboard |
+| `videos.json` | our videos: title, publishedAt / publishAt, privacy, Short?, song group, stats | no (refreshed daily) |
+| `analytics.json` | our channel: daily views/subs/watch time (56 d), countries, format split, per-video | no (refreshed daily) |
+| `first2.json` | first-two-days views per Short from Analytics (the backfill) | no |
+| `snapshots.jsonl` | 3-hourly view snapshots, first 72 h | no |
+| `peer_snapshots.jsonl` | peer uploads with stats | no |
+| `comments.jsonl` | comment id + time + own/peer - the activity signal (no text, no author) | no |
+| `proposals.json` | schedule moves: pending / approved / applied / rejected / failed | dashboard |
+| `reports/<year>-W<nn>.json` | weekly reports | no |
+| `jobs.log` | every job run | no |
+
+**30-day retention is a promise in the public privacy policy** (pmstusnepal.com/privacy): raw API data
+(snapshots, peer snapshots, comment times, first2) is purged after 30 days by every `collect`; analytics
+are re-fetched daily. Keep it that way - add new raw data only with the same purge.
+
+## The model
+
+- **Score of a Short** = ln((first-48h views + 10) / (channel median + 10)), minus a leave-one-out,
+  shrunk average for its song group (Baini always outdraws 9 to 5; that is the song, not the slot).
+  First-48h views come from snapshots when they bracket 48 h, else Analytics day 0 + day 1.
+- **Slot** = weekday + Nepal time from `config.slots` (a publish time within 90 min counts).
+- **Prior** per slot = 0.5 · ln(comment activity in the 3 h after the slot / average 3 h), ours + 2 × peers,
+  weight `prior_strength` Shorts. Posterior mean = (k·prior + Σ scores) / (k + n), sd = obs_sd / √(k + n).
+- **Planner**: the scheduled Shorts in (now + min_hours_ahead, now + horizon_days] keep their order
+  (the song rotation is already in it) and are re-assigned to slot occurrences, at most one per day,
+  maximising Σ slot value − min_gain per move (raised until ≤ max_moves_per_week). A share
+  `explore_rate` of slots is valued by a Thompson sample instead of the mean, so slots with little
+  evidence get tested. Rejected proposals are never re-proposed.
+- **Apply** re-checks each Short is still private, scheduled and > min_hours_ahead away, then
+  `videos.update` publishAt, and updates the uploader's `result.json`.
+
+## Rules the planner does not know - keep them when scheduling by hand
+
+- Never two Shorts of the same song back to back; big songs (Baini, Garibi) every ~2 weeks.
+- At most one Short a day; Wed / Sat / Sun 18:45 NPT is the base cadence until the data says otherwise.
+- Uploads cost 1,600 quota units each (~5 per day with thumbnails + schedule); collect is ~150 units,
+  the playlist rebuild ~2,000. Plan big upload batches on days the playlist job does not run.
+- New API scopes or new kinds of stored data -> tell the session working on D:/pmstmigrate so the
+  privacy page stays true.

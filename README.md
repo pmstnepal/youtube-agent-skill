@@ -1,6 +1,6 @@
 # The YouTube agent skill
 
-Twelve Claude skills that run a YouTube channel. Free, MIT, no signup. Eleven need no API key and
+Thirteen Claude skills that run a YouTube channel. Free, MIT, no signup. Twelve need no API key and
 nothing to connect; `/yt-host` is the exception and says so.
 
 One of them writes your script off 21 hook formulas and scores the hook before you waste a take on
@@ -47,7 +47,7 @@ Then spend ten minutes on [`templates/voice.md`](templates/voice.md). Copy it to
 my voice.md from these". Every skill reads that file. It matters more here than anywhere else,
 because you have to say the words out loud.
 
-## The twelve
+## The thirteen
 
 | command | what it does |
 | --- | --- |
@@ -63,11 +63,13 @@ because you have to say the words out loud.
 | `/yt-chapters` | Chapters from a transcript, validated against YouTube's own rules so they render. |
 | `/yt-audit` | The whole channel, ending in ONE fix rather than twenty. |
 | `/yt-host` | The same host in every video: one approved portrait and voice, turned into talking clips, each checked against the real face and teeth. Needs a sync.so key and ffprobe; paid per second. |
+| `/yt-review` | The pre-publish review: script, then the finished cut, through seven lenses - algorithm, psychology, motivation, social, cinematic, attachment, trust - and the conflicts between them. Ends in three fixes. |
+| `/yt-insights` | When to publish, learned from the channel's own data: our Shorts' first 48 hours, our audience's and similar channels' activity, a slot model that proposes schedule moves, and a local dashboard to approve them (or auto-approve), plus the playlist automation's schedule. Needs the automation venv, OAuth and Windows Task Scheduler. |
 
-## The nine tools
+## The ten tools
 
-The first six run on a clean Python 3 with no dependencies. The three `/yt-host` tools need more:
-`avatar.py` calls ffprobe and a paid API, `ai_particles.py` and `logo.py` need numpy, Pillow and ffmpeg. They are the reason the skills are
+The first six run on a clean Python 3 with no dependencies. The three `/yt-host` tools and `review.py` need more:
+`avatar.py` calls ffprobe and a paid API, `ai_particles.py`, `logo.py` and `review.py` need numpy, Pillow and ffmpeg. They are the reason the skills are
 not just prompts.
 
 ```bash
@@ -80,6 +82,9 @@ python3 skills/yt-viral/swipe.py collected.json --min 2.0      # outliers by own
 python3 skills/yt-host/avatar.py line.mp3 clip.mp4 [--go]       # talking host from the approved portrait
 python3 skills/yt-host/ai_particles.py ai.wav out.mp4           # the AI as a 3D particle sphere
 python3 skills/yt-host/logo.py in.mp4 out.mp4 --outro          # animated logo: --intro, --outro, --badge
+python3 skills/yt-review/review.py script timeline.json      # seven-lens script review
+python3 skills/yt-review/review.py cut ep.mp4 --sheet s.jpg  # the cut: loudness, stillness, safe zones
+skills/yt-insights/dashboard.cmd                              # insights dashboard -> http://127.0.0.1:8765
 ```
 
 ## The fine print

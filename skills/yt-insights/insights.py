@@ -1,0 +1,858 @@
+"""Audience insights + publish-time planner for PMST Nepal.
+
+    python insights.py auth        -> one-time browser sign-in (YouTube + YouTube Analytics, read + schedule)
+    python insights.py collect     -> daily: our videos, our analytics, peer channels, comment times; purge > 30 days
+    python insights.py track       -> every 3 h: view snapshots of Shorts in their first 72 h (ours + peers)
+    python insights.py plan        -> score slots, write proposals for the next HORIZON days
+    python insights.py apply       -> move approved proposals on YouTube (videos.update publishAt)
+    python insights.py report      -> weekly report (reports/<year>-W<week>.json) + plan
+    python insights.py daily       -> collect + apply (what the 04:00 task runs)
+    python insights.py install-tasks -> register the track / daily / weekly Windows tasks
+    python insights.py serve       -> local dashboard on http://127.0.0.1:8765 (also runs/schedules the playlist automation)
+    python insights.py status      -> one screen: data age, slots, proposals
+
+Data lives in data/insights/ (JSON, editable; config.json and channels.json are meant to be hand-edited too).
+Raw API data (snapshots, peer videos, comment times) is deleted after 30 days, as the privacy policy promises;
+what stays longer is derived: per-slot scores, per-video early-view scores, weekly reports.
+
+The model, in one paragraph: a Short's "score" is ln(its first-48-hour views / the channel's median for
+Shorts), minus a shrunk average for its song (Baini always beats 9 to 5 - that is not the slot's doing).
+Each publish slot (weekday + Nepal time) has a prior from when the audience comments (ours + peers) and is
+updated by the scores of the Shorts published in it. The planner keeps the order of the scheduled Shorts
+(the rotation rules are already in it), and moves them onto the best slots, one per day, only when the gain
+beats a threshold - with a share of moves spent exploring slots that have little evidence (Thompson sampling).
+"""
+import datetime as dt, json, math, os, random, re, statistics, sys, threading, traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+DATA = os.environ.get("PMST_INSIGHTS_DIR", os.path.join(REPO, "data", "insights"))
+AUTOMATION = "D:/pmst-services/automation"
+CLIENT_SECRET = os.environ.get("CREDENTIALS_FILE", f"{AUTOMATION}/client_secret.json")   # path only, never read here
+TOKEN = os.path.join(os.path.expanduser("~"), ".claude", "youtube", "insights", "token.json")
+QUEUE_DONE = f"{AUTOMATION}/upload_queue/_uploaded"
+SCOPES = ["https://www.googleapis.com/auth/youtube.force-ssl",
+          "https://www.googleapis.com/auth/yt-analytics.readonly"]
+NPT = dt.timezone(dt.timedelta(hours=5, minutes=45))
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+RETENTION_DAYS = 30
+
+DEFAULT_CONFIG = {
+    "auto_approve": False,
+    "explore_rate": 0.2,            # share of moves that test a less-proven slot
+    "horizon_days": 21,             # how far ahead the planner may move things
+    "min_hours_ahead": 24,          # never touch a Short going public sooner than this
+    "min_gain": 0.10,               # ln-units a move must win (0.10 ~ +10 % expected early views)
+    "max_moves_per_week": 4,
+    "prior_strength": 2.0,          # how many Shorts' worth the activity prior counts for
+    "obs_sd": 0.6,                  # spread of a single Short's score
+    "slots": [                      # candidate publish times, Nepal time
+        {"id": "wed-1845", "day": "Wed", "npt": "18:45"}, {"id": "sat-1845", "day": "Sat", "npt": "18:45"},
+        {"id": "sun-1845", "day": "Sun", "npt": "18:45"}, {"id": "fri-1845", "day": "Fri", "npt": "18:45"},
+        {"id": "tue-1845", "day": "Tue", "npt": "18:45"}, {"id": "thu-2015", "day": "Thu", "npt": "20:15"},
+        {"id": "sat-1245", "day": "Sat", "npt": "12:45"}, {"id": "sun-0745", "day": "Sun", "npt": "07:45"},
+    ],
+    "groups": {                     # title regex -> song/series, so a song's strength is not credited to a slot
+        "baini": "baini|selin", "garibi": "garibi", "mahasagar": "maha ?sagar|nima rumba",
+        "kancha": "kancha", "9to5": "9 to 5", "prashant": "prashant", "askai": "asked ai|i asked",
+        "tihar": "tihar", "news": "ground stop|grounded|news update",
+    },
+}
+
+# ---------------------------------------------------------------- storage
+
+def path(name):
+    return os.path.join(DATA, name)
+
+def load(name, default):
+    try:
+        with open(path(name), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+def save(name, obj):
+    os.makedirs(os.path.dirname(path(name)), exist_ok=True)
+    tmp = path(name) + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, path(name))
+
+def append_rows(name, rows):
+    with open(path(name), "a", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+def read_rows(name):
+    try:
+        with open(path(name), encoding="utf-8") as f:
+            return [json.loads(l) for l in f if l.strip()]
+    except OSError:
+        return []
+
+def config():
+    c = dict(DEFAULT_CONFIG); c.update(load("config.json", {}))
+    return c
+
+def log(msg):
+    line = f"{now().isoformat(timespec='seconds')}  {msg}"
+    print(line, flush=True)
+    with open(path("jobs.log"), "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+def now():
+    return dt.datetime.now(dt.timezone.utc)
+
+def ts(s):
+    return dt.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+def iso(t):
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def seconds(duration):
+    m = re.fullmatch(r"P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", duration or "")
+    if not m:
+        return 0
+    d, h, mi, s = (int(x or 0) for x in m.groups())
+    return d * 86400 + h * 3600 + mi * 60 + s
+
+# ---------------------------------------------------------------- auth
+
+def services():
+    from google.oauth2.credentials import Credentials
+    from google.auth.transport.requests import Request
+    from googleapiclient.discovery import build
+    if not os.path.exists(TOKEN):
+        raise RuntimeError("not signed in - run: insights.py auth (or the Sign in button on the dashboard)")
+    creds = Credentials.from_authorized_user_file(TOKEN, SCOPES)
+    if not creds.valid:
+        creds.refresh(Request())
+        with open(TOKEN, "w") as f:
+            f.write(creds.to_json())
+    return (build("youtube", "v3", credentials=creds, cache_discovery=False),
+            build("youtubeAnalytics", "v2", credentials=creds, cache_discovery=False))
+
+def auth():
+    from google_auth_oauthlib.flow import InstalledAppFlow
+    os.makedirs(os.path.dirname(TOKEN), exist_ok=True)
+    creds = InstalledAppFlow.from_client_secrets_file(CLIENT_SECRET, SCOPES).run_local_server(port=0)
+    with open(TOKEN, "w") as f:
+        f.write(creds.to_json())
+    log("auth: signed in")
+
+# ---------------------------------------------------------------- collection
+
+def chunks(xs, n=50):
+    for i in range(0, len(xs), n):
+        yield xs[i:i + n]
+
+def video_rows(yt, ids):
+    out = []
+    for part in chunks(ids):
+        r = yt.videos().list(part="snippet,statistics,contentDetails,status", id=",".join(part)).execute()
+        out += r.get("items", [])
+    return out
+
+def uploads(yt, playlist, limit):
+    ids, token = [], None
+    while len(ids) < limit:
+        r = yt.playlistItems().list(part="contentDetails", playlistId=playlist, maxResults=50, pageToken=token).execute()
+        ids += [i["contentDetails"]["videoId"] for i in r.get("items", [])]
+        token = r.get("nextPageToken")
+        if not token:
+            break
+    return ids[:limit]
+
+def group_of(title, cfg):
+    t = title.lower()
+    for g, rx in cfg["groups"].items():
+        if re.search(rx, t):
+            return g
+    return "other"
+
+def collect_own(yt, cfg):
+    ch = yt.channels().list(part="snippet,statistics,contentDetails", mine=True).execute()["items"][0]
+    ids = uploads(yt, ch["contentDetails"]["relatedPlaylists"]["uploads"], 400)
+    vids = {}
+    for v in video_rows(yt, ids):
+        sn, st, s = v["snippet"], v.get("statistics", {}), v["status"]
+        sec = seconds(v["contentDetails"].get("duration"))
+        vids[v["id"]] = {
+            "id": v["id"], "title": sn["title"], "publishedAt": sn["publishedAt"],
+            "publishAt": s.get("publishAt"), "privacy": s["privacyStatus"], "sec": sec, "short": 0 < sec <= 180,
+            "group": group_of(sn["title"], cfg), "views": int(st.get("viewCount", 0)),
+            "likes": int(st.get("likeCount", 0)), "comments": int(st.get("commentCount", 0)),
+        }
+    save("channel.json", {"id": ch["id"], "title": ch["snippet"]["title"], "subs": int(ch["statistics"].get("subscriberCount", 0)),
+                          "views": int(ch["statistics"].get("viewCount", 0)), "videos": int(ch["statistics"].get("videoCount", 0)),
+                          "at": iso(now())})
+    save("videos.json", vids)
+    return ch["id"], vids
+
+def collect_analytics(ya, vids):
+    end = now().date(); start28 = end - dt.timedelta(days=28); start56 = end - dt.timedelta(days=56)
+
+    def q(**kw):
+        r = ya.reports().query(ids="channel==MINE", **kw).execute()
+        cols = [h["name"] for h in r.get("columnHeaders", [])]
+        return [dict(zip(cols, row)) for row in r.get("rows", []) or []]
+
+    out = {"at": iso(now())}
+    out["daily"] = q(startDate=str(start56), endDate=str(end), metrics="views,estimatedMinutesWatched,subscribersGained,subscribersLost",
+                     dimensions="day", sort="day")
+    out["countries"] = q(startDate=str(start28), endDate=str(end), metrics="views", dimensions="country", sort="-views", maxResults=10)
+    try:
+        out["content_type"] = q(startDate=str(start28), endDate=str(end), metrics="views", dimensions="creatorContentType")
+    except Exception as e:                      # older API projects may not expose this dimension
+        out["content_type"] = []; log(f"analytics: content type unavailable ({e.__class__.__name__})")
+    out["per_video"] = q(startDate=str(end - dt.timedelta(days=90)), endDate=str(end),
+                         metrics="views,averageViewPercentage,subscribersGained,likes,shares", dimensions="video",
+                         sort="-views", maxResults=200)
+    # first-two-days views per Short published in the last 120 days (the backfill for the slot model)
+    first2 = load("first2.json", {})
+    cutoff = now() - dt.timedelta(days=120)
+    for v in vids.values():
+        if not v["short"] or v["privacy"] != "public" or ts(v["publishedAt"]) < cutoff or v["id"] in first2:
+            continue
+        if now() - ts(v["publishedAt"]) < dt.timedelta(days=3):
+            continue                            # not settled yet - track.py snapshots cover it
+        d0 = ts(v["publishedAt"]).date()
+        rows = q(startDate=str(d0), endDate=str(d0 + dt.timedelta(days=1)), metrics="views", dimensions="day",
+                 filters=f"video=={v['id']}")
+        first2[v["id"]] = {"views": sum(int(r["views"]) for r in rows), "at": iso(now())}
+    save("first2.json", first2)
+    save("analytics.json", out)
+
+def collect_peers(yt, cfg):
+    chans = load("channels.json", [])
+    rows, t = [], iso(now())
+    for c in chans:
+        if not c.get("enabled", True):
+            continue
+        try:
+            pl = c.get("uploads") or "UU" + c["id"][2:]
+            ids = uploads(yt, pl, 10)
+            for v in video_rows(yt, ids):
+                st = v.get("statistics", {}); sec = seconds(v["contentDetails"].get("duration"))
+                rows.append({"t": t, "ch": c["id"], "vid": v["id"], "title": v["snippet"]["title"][:120],
+                             "pub": v["snippet"]["publishedAt"], "sec": sec, "short": 0 < sec <= 180,
+                             "views": int(st.get("viewCount", 0)), "likes": int(st.get("likeCount", 0)),
+                             "comments": int(st.get("commentCount", 0))})
+        except Exception as e:
+            log(f"peers: {c.get('title', c['id'])} failed: {e}")
+    append_rows("peer_snapshots.jsonl", rows)
+    return rows
+
+def collect_comments(yt, own_vids, peer_rows):
+    """Times of recent public comments - the audience-activity signal. Stores time + source only."""
+    seen = {r["cid"] for r in read_rows("comments.jsonl")}
+    since = now() - dt.timedelta(days=RETENTION_DAYS)
+    targets = [("own", v["id"]) for v in sorted(own_vids.values(), key=lambda v: v["publishedAt"], reverse=True)
+               if v["privacy"] == "public"][:15]
+    latest = {}
+    for r in peer_rows:
+        latest.setdefault(r["ch"], []).append(r)
+    for ch, rs in latest.items():
+        targets += [("peer", r["vid"]) for r in sorted(rs, key=lambda r: r["pub"], reverse=True)[:5] if r["comments"] > 0]
+    new = []
+    for src, vid in targets:
+        try:
+            r = yt.commentThreads().list(part="snippet", videoId=vid, order="time", maxResults=100, textFormat="plainText").execute()
+        except Exception:
+            continue                            # comments disabled
+        for it in r.get("items", []):
+            when = it["snippet"]["topLevelComment"]["snippet"]["publishedAt"]
+            if it["id"] not in seen and ts(when) >= since:
+                new.append({"cid": it["id"], "t": when, "src": src}); seen.add(it["id"])
+    append_rows("comments.jsonl", new)
+    return len(new)
+
+def purge():
+    cut = now() - dt.timedelta(days=RETENTION_DAYS)
+    for name, key in (("snapshots.jsonl", "t"), ("peer_snapshots.jsonl", "t"), ("comments.jsonl", "t")):
+        rows = read_rows(name)
+        keep = [r for r in rows if ts(r[key]) >= cut]
+        if len(keep) != len(rows):
+            with open(path(name), "w", encoding="utf-8") as f:
+                for r in keep:
+                    f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    # analytics-derived first-2-day views are refreshed by re-querying after 30 days
+    first2 = load("first2.json", {})
+    save("first2.json", {k: v for k, v in first2.items() if ts(v["at"]) >= cut})
+
+def collect():
+    cfg = config()
+    yt, ya = services()
+    _, vids = collect_own(yt, cfg); log(f"collect: {len(vids)} of our videos")
+    try:
+        collect_analytics(ya, vids); log("collect: analytics refreshed")
+    except Exception as e:
+        log(f"collect: analytics failed: {e}")
+    peers = collect_peers(yt, cfg); log(f"collect: {len(peers)} peer video snapshots")
+    log(f"collect: {collect_comments(yt, vids, peers)} new comment times")
+    purge()
+    save("state.json", {**load("state.json", {}), "collected": iso(now())})
+
+def track():
+    """Snapshot views of Shorts (ours + peers) in their first 72 h - the early-velocity curve."""
+    yt, _ = services()
+    vids = load("videos.json", {})
+    win = now() - dt.timedelta(hours=72)
+    ours = [v["id"] for v in vids.values() if v["privacy"] == "public" and ts(v["publishedAt"]) >= win]
+    # scheduled Shorts that went public since the last collect are still "private" in videos.json
+    ours += [v["id"] for v in vids.values() if v.get("publishAt") and win <= ts(v["publishAt"]) <= now()]
+    peer_ids = sorted({r["vid"] for r in read_rows("peer_snapshots.jsonl") if ts(r["pub"]) >= win})
+    rows, t = [], iso(now())
+    for v in video_rows(yt, sorted(set(ours)) + peer_ids):
+        st = v.get("statistics", {})
+        rows.append({"t": t, "vid": v["id"], "pub": v["snippet"]["publishedAt"], "own": v["id"] in ours,
+                     "views": int(st.get("viewCount", 0)), "likes": int(st.get("likeCount", 0))})
+    append_rows("snapshots.jsonl", rows)
+    save("state.json", {**load("state.json", {}), "tracked": iso(now())})
+    log(f"track: {len(rows)} snapshots ({len(set(ours))} ours)")
+
+# ---------------------------------------------------------------- model
+
+def npt_slot(t, cfg):
+    """The configured slot a publish time belongs to (same weekday, within 90 min), else None."""
+    loc = t.astimezone(NPT)
+    for s in cfg["slots"]:
+        if DAYS[loc.weekday()] != s["day"]:
+            continue
+        h, m = map(int, s["npt"].split(":"))
+        if abs((loc.hour * 60 + loc.minute) - (h * 60 + m)) <= 90:
+            return s["id"]
+    return None
+
+def views_at_48h(vid, pub):
+    """Interpolated from snapshots when they bracket 48 h, else None."""
+    pts = sorted(((ts(r["t"]) - pub).total_seconds() / 3600, r["views"]) for r in read_rows("snapshots.jsonl") if r["vid"] == vid)
+    before = [p for p in pts if p[0] <= 48]; after = [p for p in pts if p[0] >= 48]
+    if before and after:
+        (h0, v0), (h1, v1) = before[-1], after[0]
+        return v0 if h1 == h0 else v0 + (v1 - v0) * (48 - h0) / (h1 - h0)
+    return None
+
+def scores(cfg):
+    """Per-Short early score, adjusted for its song."""
+    vids, first2 = load("videos.json", {}), load("first2.json", {})
+    rows = []
+    for v in vids.values():
+        if not v["short"] or v["privacy"] != "public":
+            continue
+        pub = ts(v["publishedAt"])
+        if now() - pub < dt.timedelta(hours=48):
+            continue
+        early = views_at_48h(v["id"], pub)
+        src = "snapshots"
+        if early is None and v["id"] in first2:
+            early, src = first2[v["id"]]["views"], "analytics"
+        if early is None:
+            continue
+        rows.append({"id": v["id"], "title": v["title"], "pub": v["publishedAt"], "group": v["group"],
+                     "slot": npt_slot(pub, cfg), "early": round(early), "src": src})
+    if not rows:
+        return []
+    base = statistics.median(r["early"] for r in rows)
+    for r in rows:
+        r["raw"] = math.log((r["early"] + 10) / (base + 10))
+    for r in rows:                              # leave-one-out song effect, shrunk toward 0
+        same = [o["raw"] for o in rows if o["group"] == r["group"] and o is not r and r["group"] != "other"]
+        effect = (sum(same) / len(same)) * len(same) / (len(same) + 2) if same else 0.0
+        r["score"] = round(r["raw"] - effect, 3); r["raw"] = round(r["raw"], 3); r["base"] = base
+    return sorted(rows, key=lambda r: r["pub"], reverse=True)
+
+def heatmap():
+    """Comment counts per Nepal weekday x hour (168 cells), ours and peers', last 30 days."""
+    own, peer = [0] * 168, [0] * 168
+    for r in read_rows("comments.jsonl"):
+        loc = ts(r["t"]).astimezone(NPT)
+        (own if r["src"] == "own" else peer)[loc.weekday() * 24 + loc.hour] += 1
+    return {"own": own, "peer": peer}
+
+def activity_prior(cfg, hm):
+    """ln(activity in the 3 h after a slot / average 3 h activity), halved - a weak prior per slot."""
+    both = [a + 2 * b for a, b in zip(hm["own"], hm["peer"])]   # our own audience counts double
+    total = sum(both)
+    if total < 50:
+        return {s["id"]: 0.0 for s in cfg["slots"]}
+    avg3 = total / 168 * 3
+    out = {}
+    for s in cfg["slots"]:
+        d = DAYS.index(s["day"]); h = int(s["npt"].split(":")[0])
+        win = sum(both[(d * 24 + h + k) % 168] for k in range(3))
+        out[s["id"]] = round(0.5 * math.log((win + 1) / (avg3 + 1)), 3)
+    return out
+
+def slot_table(cfg, sc=None, hm=None):
+    sc = scores(cfg) if sc is None else sc
+    hm = heatmap() if hm is None else hm
+    prior = activity_prior(cfg, hm)
+    k0, sd = cfg["prior_strength"], cfg["obs_sd"]
+    out = []
+    for s in cfg["slots"]:
+        obs = [r["score"] for r in sc if r["slot"] == s["id"]]
+        n = len(obs)
+        mean = (k0 * prior[s["id"]] + sum(obs)) / (k0 + n)
+        out.append({**s, "n": n, "prior": prior[s["id"]], "mean": round(mean, 3), "sd": round(sd / math.sqrt(k0 + n), 3),
+                    "obs_mean": round(sum(obs) / n, 3) if n else None})
+    return sorted(out, key=lambda s: -s["mean"])
+
+# ---------------------------------------------------------------- planning
+
+def occurrences(cfg, start, end):
+    occ = []
+    day = start.astimezone(NPT).date()
+    while dt.datetime.combine(day, dt.time(0), NPT) <= end:
+        for s in cfg["slots"]:
+            if DAYS[day.weekday()] == s["day"]:
+                h, m = map(int, s["npt"].split(":"))
+                t = dt.datetime.combine(day, dt.time(h, m), NPT).astimezone(dt.timezone.utc)
+                if start <= t <= end:
+                    occ.append({"slot": s["id"], "t": t})
+        day += dt.timedelta(days=1)
+    return sorted(occ, key=lambda o: o["t"])
+
+def plan(reason="manual"):
+    cfg = config()
+    vids = load("videos.json", {})
+    lo = now() + dt.timedelta(hours=cfg["min_hours_ahead"]); hi = now() + dt.timedelta(days=cfg["horizon_days"])
+    upcoming = sorted((v for v in vids.values() if v.get("publishAt") and v["privacy"] == "private"
+                       and lo <= ts(v["publishAt"]) <= hi), key=lambda v: v["publishAt"])
+    table = {s["id"]: s for s in slot_table(cfg)}
+    occ = occurrences(cfg, lo, hi)
+    # Shorts going public before `lo` or after `hi` are fixed - their days are taken
+    fixed_days = {ts(v["publishAt"]).astimezone(NPT).date() for v in vids.values()
+                  if v.get("publishAt") and v["privacy"] == "private" and v not in upcoming}
+    occ = [o for o in occ if o["t"].astimezone(NPT).date() not in fixed_days]
+    week = now().isocalendar()
+    rng = random.Random(week[0] * 100 + week[1])
+    explore = {s for s in sorted(table) if rng.random() < cfg["explore_rate"]}
+    value = {s: (rng.gauss(t["mean"], t["sd"]) if s in explore else t["mean"]) for s, t in table.items()}
+
+    def solve(penalty):
+        """Order-preserving assignment, one Short per day, maximising slot value minus a cost per move."""
+        n, m = len(upcoming), len(occ)
+        cur = [ts(v["publishAt"]) for v in upcoming]
+        NEG = -1e9
+        best = [[NEG] * m for _ in range(n)]; back = [[-1] * m for _ in range(n)]
+        for i in range(n):
+            for j in range(m):
+                gain = value[occ[j]["slot"]] - (0 if abs((occ[j]["t"] - cur[i]).total_seconds()) < 60 else penalty)
+                if i == 0:
+                    best[i][j] = gain; continue
+                for k in range(j):
+                    if occ[k]["t"].astimezone(NPT).date() < occ[j]["t"].astimezone(NPT).date() and best[i - 1][k] > NEG:
+                        if best[i - 1][k] + gain > best[i][j]:
+                            best[i][j], back[i][j] = best[i - 1][k] + gain, k
+        if n == 0 or n > m or max(best[n - 1]) <= NEG:
+            return None
+        j = max(range(m), key=lambda j: best[n - 1][j]); pick = []
+        for i in range(n - 1, -1, -1):
+            pick.append(j); j = back[i][j]
+        return pick[::-1]
+
+    penalty, pick = cfg["min_gain"], None
+    for _ in range(12):                         # raise the move cost until the weekly cap holds
+        pick = solve(penalty)
+        if pick is None:
+            break
+        moves = sum(1 for i, j in enumerate(pick) if abs((occ[j]["t"] - ts(upcoming[i]["publishAt"])).total_seconds()) >= 60)
+        if moves <= cfg["max_moves_per_week"]:
+            break
+        penalty *= 1.5
+    old = load("proposals.json", [])
+    keep = [p for p in old if p["status"] in ("applied", "rejected", "failed")]
+    props = []
+    if pick:
+        for i, j in enumerate(pick):
+            v, o = upcoming[i], occ[j]
+            if abs((o["t"] - ts(v["publishAt"])).total_seconds()) < 60:
+                continue
+            cur_slot = npt_slot(ts(v["publishAt"]), cfg)
+            gain = table[o["slot"]]["mean"] - (table[cur_slot]["mean"] if cur_slot in table else 0.0)
+            props.append({
+                "id": f"{v['id']}-{iso(o['t'])}", "videoId": v["id"], "title": v["title"], "group": v["group"],
+                "from": v["publishAt"], "to": iso(o["t"]), "from_slot": cur_slot, "to_slot": o["slot"],
+                "gain": round(gain, 3), "kind": "explore" if o["slot"] in explore else "exploit",
+                "status": "approved" if cfg["auto_approve"] else "pending", "created": iso(now()), "reason": reason,
+            })
+    rejected = {p["id"] for p in keep if p["status"] == "rejected"}
+    props = [p for p in props if p["id"] not in rejected]
+    save("proposals.json", keep + props)
+    log(f"plan ({reason}): {len(upcoming)} upcoming, {len(props)} proposed"
+        + (" (auto-approved)" if cfg["auto_approve"] and props else ""))
+    return props
+
+def apply():
+    cfg = config()
+    props = load("proposals.json", [])
+    todo = [p for p in props if p["status"] == "approved"]
+    if not todo:
+        log("apply: nothing approved"); return 0
+    yt, _ = services()
+    lo = now() + dt.timedelta(hours=cfg["min_hours_ahead"])
+    done = 0
+    for p in todo:
+        try:
+            v = yt.videos().list(part="status", id=p["videoId"]).execute()["items"][0]
+            st = v["status"]
+            if st["privacyStatus"] != "private" or not st.get("publishAt") or ts(st["publishAt"]) < lo or ts(p["to"]) < lo:
+                p["status"], p["note"] = "failed", "no longer a scheduled Short far enough ahead"; continue
+            body = {"privacyStatus": "private", "publishAt": p["to"], "selfDeclaredMadeForKids": st.get("selfDeclaredMadeForKids", False),
+                    "embeddable": st.get("embeddable", True), "publicStatsViewable": st.get("publicStatsViewable", True),
+                    "license": st.get("license", "youtube")}
+            r = yt.videos().update(part="status", body={"id": p["videoId"], "status": body}).execute()
+            p["status"], p["applied"] = "applied", iso(now()); done += 1
+            log(f"apply: {p['title'][:50]} {p['from']} -> {r['status'].get('publishAt')}")
+            sync_result_json(p["videoId"], p["to"])
+        except Exception as e:
+            p["status"], p["note"] = "failed", str(e)[:200]; log(f"apply: {p['videoId']} failed: {e}")
+    save("proposals.json", props)
+    return done
+
+def sync_result_json(video_id, publish_at):
+    """Keep the uploader's record (upload_queue/_uploaded/*/result.json) in step with YouTube."""
+    if not os.path.isdir(QUEUE_DONE):
+        return
+    for name in os.listdir(QUEUE_DONE):
+        p = os.path.join(QUEUE_DONE, name, "result.json")
+        try:
+            r = json.load(open(p))
+        except (OSError, ValueError):
+            continue
+        if r.get("videoId") == video_id:
+            r["publishAt"] = publish_at; json.dump(r, open(p, "w"), indent=2)
+
+# ---------------------------------------------------------------- report
+
+def peer_summary():
+    rows = read_rows("peer_snapshots.jsonl")
+    latest = {}
+    for r in rows:
+        if r["vid"] not in latest or r["t"] > latest[r["vid"]]["t"]:
+            latest[r["vid"]] = r
+    chans = {c["id"]: c for c in load("channels.json", [])}
+    per = {}
+    cut = now() - dt.timedelta(days=30)
+    for r in latest.values():
+        if ts(r["pub"]) < cut:
+            continue
+        hours = max(1.0, (ts(r["t"]) - ts(r["pub"])).total_seconds() / 3600)
+        r = {**r, "vph": round(r["views"] / hours, 1), "pub_npt": ts(r["pub"]).astimezone(NPT).strftime("%a %H:%M")}
+        per.setdefault(r["ch"], []).append(r)
+    out = []
+    for ch, rs in per.items():
+        rs.sort(key=lambda r: -r["vph"])
+        out.append({"id": ch, "title": chans.get(ch, {}).get("title", ch), "uploads30": len(rs),
+                    "shorts30": sum(1 for r in rs if r["short"]),
+                    "median_vph": statistics.median(r["vph"] for r in rs), "top": rs[:3]})
+    pubs = [0] * 168
+    for rs in per.values():
+        for r in rs:
+            loc = ts(r["pub"]).astimezone(NPT); pubs[loc.weekday() * 24 + loc.hour] += 1
+    return sorted(out, key=lambda c: -c["median_vph"]), pubs
+
+def recommendations(cfg, table, sc, hm, peers):
+    rec = []
+    top = table[0] if table else None
+    if top:
+        rec.append(f"Best-scoring slot: {top['day']} {top['npt']} NPT (score {top['mean']:+.2f}, {top['n']} Shorts of evidence).")
+    thin = [s for s in table if s["n"] < 2]
+    if thin:
+        rec.append("Little evidence yet for: " + ", ".join(f"{s['day']} {s['npt']}" for s in thin)
+                   + " - the planner spends part of its moves testing these.")
+    both = [a + 2 * b for a, b in zip(hm["own"], hm["peer"])]
+    if sum(both) >= 50:
+        best = sorted(range(168), key=lambda i: -sum(both[(i + k) % 168] for k in range(3)))[:3]
+        rec.append("Most active 3-hour windows (comments, Nepal time): "
+                   + ", ".join(f"{DAYS[i // 24]} {i % 24:02d}:00" for i in best) + ".")
+    if sc:
+        g = {}
+        for r in sc:
+            g.setdefault(r["group"], []).append(r["raw"])
+        strong = sorted(((sum(v) / len(v), k, len(v)) for k, v in g.items() if len(v) >= 2), reverse=True)
+        if strong:
+            rec.append("Strongest series so far: " + ", ".join(f"{k} ({m:+.2f}, n={n})" for m, k, n in strong[:3]) + ".")
+    if peers:
+        p = peers[0]
+        rec.append(f"Fastest peer this month: {p['title']} (median {p['median_vph']:.0f} views/hour, {p['shorts30']} Shorts in 30 days).")
+    return rec
+
+def report():
+    cfg = config()
+    sc, hm = scores(cfg), heatmap()
+    table = slot_table(cfg, sc, hm)
+    peers, peer_pubs = peer_summary()
+    an = load("analytics.json", {})
+    daily = an.get("daily", [])
+    last7 = daily[-7:]; prev7 = daily[-14:-7]
+    s = lambda rows, k: sum(int(r.get(k, 0)) for r in rows)
+    props = plan("weekly report")
+    y, w, _ = now().isocalendar()
+    rep = {
+        "week": f"{y}-W{w:02d}", "at": iso(now()),
+        "kpi": {"views7": s(last7, "views"), "views_prev7": s(prev7, "views"),
+                "subs7": s(last7, "subscribersGained") - s(last7, "subscribersLost"),
+                "subs_prev7": s(prev7, "subscribersGained") - s(prev7, "subscribersLost"),
+                "minutes7": s(last7, "estimatedMinutesWatched")},
+        "slots": table, "shorts": sc[:30], "peers": peers, "peer_publish": peer_pubs,
+        "recommendations": recommendations(cfg, table, sc, hm, peers),
+        "proposals": props,
+    }
+    save(f"reports/{rep['week']}.json", rep)
+    log(f"report: {rep['week']} written, {len(props)} proposals")
+    return rep
+
+# ---------------------------------------------------------------- scheduled jobs (Windows Task Scheduler)
+
+PY = f"{AUTOMATION}/venv/Scripts/python.exe"
+ME = os.path.join(HERE, "insights.py")
+# name: (task name, command line, working dir) - triggers are set in install_tasks / set_playlist_schedule
+TASKS = {
+    "track": ("PMST insights track", f'"{ME}" track', HERE),
+    "daily": ("PMST insights daily", f'"{ME}" daily', HERE),
+    "weekly": ("PMST insights weekly", f'"{ME}" report', HERE),
+    "playlist": ("PMST playlist automation", "main.py", AUTOMATION),
+}
+
+def ps(script):
+    import subprocess
+    r = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:300])
+    return r.stdout
+
+def register(key, trigger_ps):
+    name, args, wd = TASKS[key]
+    ps(f"""$a = New-ScheduledTaskAction -Execute '{PY}' -Argument '{args.replace("'", "''")}' -WorkingDirectory '{wd}'
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit (New-TimeSpan -Hours 1) -MultipleInstances IgnoreNew
+Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger ({trigger_ps}) -Settings $s -Force | Out-Null""")
+
+def install_tasks():
+    """The three insights jobs. Times are this PC's local time."""
+    start = (dt.datetime.now() + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:00")
+    register("track", f"New-ScheduledTaskTrigger -Once -At '{start}' -RepetitionInterval (New-TimeSpan -Hours 3)")
+    register("daily", "New-ScheduledTaskTrigger -Daily -At '04:00'")
+    register("weekly", "New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00'")
+    log("tasks: insights track / daily / weekly installed")
+
+def daily():
+    collect()
+    apply()
+
+def task_info():
+    names = ",".join(f"'{t[0]}'" for t in TASKS.values())
+    try:
+        out = ps(f"""$r = foreach ($n in @({names})) {{ $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+  if ($t) {{ $i = $t | Get-ScheduledTaskInfo
+    [pscustomobject]@{{ name = $n; state = [string]$t.State; next = if ($i.NextRunTime) {{ $i.NextRunTime.ToString('o') }} else {{ $null }};
+      last = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) {{ $i.LastRunTime.ToString('o') }} else {{ $null }}; result = $i.LastTaskResult }} }} }}
+ConvertTo-Json @($r) -Compress""")
+        rows = json.loads(out or "[]")
+    except Exception as e:
+        return {"error": str(e)}
+    by = {r["name"]: r for r in rows}
+    return {k: by.get(t[0]) for k, t in TASKS.items()}
+
+WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+def set_playlist_schedule(enabled, freq="weekly", at="01:15", days=("Wednesday", "Saturday")):
+    """Auto-run for the playlist rebuild. ~2,700 quota units a run, so weekly on chosen days is the default:
+    Wed + Sat 01:15 PC time (12:00 NPT) - fresh playlists before the 18:45 NPT Shorts, and before the quota
+    day resets at 00:00 PT, so it never competes with upload batches."""
+    name = TASKS["playlist"][0]
+    days = [days] if isinstance(days, str) else list(days)
+    if not enabled:
+        ps(f"Disable-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue | Out-Null")
+    else:
+        if not re.fullmatch(r"\d{2}:\d{2}", at) or not days or any(d not in WEEKDAYS for d in days):
+            raise ValueError("bad time or days")
+        trig = (f"New-ScheduledTaskTrigger -Daily -At '{at}'" if freq == "daily"
+                else f"New-ScheduledTaskTrigger -Weekly -DaysOfWeek {','.join(days)} -At '{at}'")
+        register("playlist", trig)
+        ps(f"Enable-ScheduledTask -TaskName '{name}' | Out-Null")
+    cfg = load("config.json", {}); cfg["playlist"] = {"enabled": enabled, "freq": freq, "at": at, "days": days}
+    save("config.json", cfg)
+    log(f"playlist automation: auto-run {'on, ' + freq + ' at ' + at + (' ' + '/'.join(days) if freq == 'weekly' else '') if enabled else 'off'}")
+
+def run_playlist():
+    """The playlist rebuild (automation/main.py), started by hand from the dashboard."""
+    import subprocess
+    r = subprocess.run([PY, "main.py"], cwd=AUTOMATION, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=1800, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    log(f"playlist automation: manual run exit {r.returncode}")
+    if r.returncode:
+        raise RuntimeError((r.stderr or r.stdout).strip()[-300:])
+
+def playlist_state():
+    try:
+        last = json.load(open(f"{AUTOMATION}/last_update.json", encoding="utf-8"))
+    except (OSError, ValueError):
+        last = None
+    try:
+        with open(f"{AUTOMATION}/logs/youtube_automation.log", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-25:]
+    except OSError:
+        tail = []
+    return {"last": last, "log": [l.rstrip() for l in tail],
+            "settings": config().get("playlist", {"enabled": False, "freq": "weekly", "at": "01:15", "days": ["Wednesday", "Saturday"]})}
+
+# ---------------------------------------------------------------- dashboard server
+
+JOBS = {"running": None, "last": None}
+
+def run_job(name, fn):
+    if JOBS["running"]:
+        return False
+    def go():
+        JOBS["running"] = name
+        try:
+            fn(); JOBS["last"] = {"job": name, "ok": True, "at": iso(now())}
+        except Exception as e:
+            JOBS["last"] = {"job": name, "ok": False, "at": iso(now()), "error": str(e)[:300]}
+            log(f"{name} failed: {e}\n{traceback.format_exc()}")
+        finally:
+            JOBS["running"] = None
+    threading.Thread(target=go, daemon=True).start()
+    return True
+
+def state():
+    cfg = config()
+    sc, hm = scores(cfg), heatmap()
+    vids = load("videos.json", {})
+    upcoming = sorted((v for v in vids.values() if v.get("publishAt") and v["privacy"] == "private"
+                       and ts(v["publishAt"]) > now()), key=lambda v: v["publishAt"])
+    reports = sorted(f[:-5] for f in os.listdir(path("reports")) if f.endswith(".json")) if os.path.isdir(path("reports")) else []
+    peers, peer_pubs = peer_summary()
+    try:
+        logtail = open(path("jobs.log"), encoding="utf-8").read().splitlines()[-40:]
+    except OSError:
+        logtail = []
+    return {
+        "now": iso(now()), "config": cfg, "channels": load("channels.json", []), "channel": load("channel.json", {}),
+        "signed_in": os.path.exists(TOKEN), "state": load("state.json", {}), "jobs": JOBS,
+        "slots": slot_table(cfg, sc, hm), "shorts": sc[:40], "heatmap": hm, "upcoming": upcoming,
+        "proposals": load("proposals.json", []), "analytics": load("analytics.json", {}),
+        "peers": peers, "peer_publish": peer_pubs, "reports": reports,
+        "report": load(f"reports/{reports[-1]}.json", None) if reports else None, "log": logtail,
+        "tasks": task_info(), "playlist": playlist_state(),
+    }
+
+def serve(port=8765):
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def send(self, code, body, ctype="application/json"):
+            data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
+            self.send_response(code); self.send_header("Content-Type", ctype + "; charset=utf-8")
+            self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data)
+
+        def do_GET(self):
+            if self.path in ("/", "/index.html"):
+                return self.send(200, open(os.path.join(HERE, "dashboard.html"), "rb").read(), "text/html")
+            if self.path == "/api/state":
+                return self.send(200, state())
+            m = re.fullmatch(r"/api/report/(\d{4}-W\d{2})", self.path)
+            if m:
+                return self.send(200, load(f"reports/{m.group(1)}.json", {}))
+            self.send(404, {"error": "not found"})
+
+        def do_POST(self):
+            if self.headers.get("X-PMST") != "1":       # a custom header forces a CORS preflight: other sites can't post here
+                return self.send(403, {"error": "forbidden"})
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/api/config":
+                cfg = load("config.json", {})
+                for k in ("auto_approve", "explore_rate", "horizon_days", "min_hours_ahead", "min_gain", "max_moves_per_week", "slots", "groups"):
+                    if k in body:
+                        cfg[k] = body[k]
+                save("config.json", cfg); log(f"config: {', '.join(body)} changed from the dashboard")
+                if body.get("auto_approve"):
+                    props = load("proposals.json", [])
+                    for p in props:
+                        if p["status"] == "pending":
+                            p["status"] = "approved"
+                    save("proposals.json", props)
+                return self.send(200, {"ok": True})
+            m = re.fullmatch(r"/api/proposals/(.+)", self.path)
+            if m:
+                props = load("proposals.json", [])
+                for p in props:
+                    if p["id"] == m.group(1) and p["status"] in ("pending", "approved"):
+                        p["status"] = {"approve": "approved", "reject": "rejected", "reset": "pending"}[body["action"]]
+                save("proposals.json", props); log(f"proposal {m.group(1)}: {body['action']}")
+                return self.send(200, {"ok": True})
+            if self.path == "/api/channels":
+                chans = load("channels.json", [])
+                act = body.get("action")
+                if act == "toggle":
+                    for c in chans:
+                        if c["id"] == body["id"]:
+                            c["enabled"] = not c.get("enabled", True)
+                elif act == "remove":
+                    chans = [c for c in chans if c["id"] != body["id"]]
+                elif act == "add":
+                    try:
+                        yt, _ = services()
+                        h = body["handle"].strip()
+                        kw = {"id": h} if h.startswith("UC") else {"forHandle": h if h.startswith("@") else "@" + h}
+                        it = yt.channels().list(part="snippet,statistics,contentDetails", **kw).execute()["items"][0]
+                    except Exception as e:
+                        return self.send(400, {"error": f"channel not found: {e}"})
+                    if all(c["id"] != it["id"] for c in chans):
+                        chans.append({"id": it["id"], "title": it["snippet"]["title"], "handle": it["snippet"].get("customUrl", ""),
+                                      "subs": int(it["statistics"].get("subscriberCount", 0)), "group": body.get("group", "peer"),
+                                      "why": body.get("why", "added from dashboard"), "enabled": True,
+                                      "uploads": it["contentDetails"]["relatedPlaylists"]["uploads"]})
+                save("channels.json", chans)
+                return self.send(200, {"ok": True})
+            if self.path == "/api/playlist/schedule":
+                try:
+                    set_playlist_schedule(bool(body.get("enabled")), body.get("freq", "weekly"), body.get("at", "01:15"),
+                                          body.get("days", ["Wednesday", "Saturday"]))
+                except Exception as e:
+                    return self.send(400, {"error": str(e)})
+                return self.send(200, {"ok": True})
+            if self.path == "/api/tasks/install":
+                try:
+                    install_tasks()
+                except Exception as e:
+                    return self.send(400, {"error": str(e)})
+                return self.send(200, {"ok": True})
+            jobs = {"/api/collect": ("collect", lambda: (collect(), track())), "/api/plan": ("plan", lambda: plan("dashboard")),
+                    "/api/apply": ("apply", apply), "/api/report": ("report", report), "/api/auth": ("auth", auth),
+                    "/api/playlist/run": ("playlist", run_playlist)}
+            if self.path in jobs:
+                name, fn = jobs[self.path]
+                return self.send(200 if run_job(name, fn) else 409, {"ok": True, "job": name})
+            self.send(404, {"error": "not found"})
+
+    srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+    print(f"dashboard: http://127.0.0.1:{port}", flush=True)
+    srv.serve_forever()
+
+def status():
+    cfg = config(); st = load("state.json", {})
+    print(f"signed in: {os.path.exists(TOKEN)}   collected: {st.get('collected')}   tracked: {st.get('tracked')}")
+    print(f"auto-approve: {cfg['auto_approve']}   explore: {cfg['explore_rate']}")
+    for s in slot_table(cfg):
+        print(f"  {s['day']} {s['npt']}  mean {s['mean']:+.2f} +-{s['sd']:.2f}  n={s['n']}  prior {s['prior']:+.2f}")
+    for p in load("proposals.json", []):
+        if p["status"] in ("pending", "approved"):
+            print(f"  [{p['status']}] {p['title'][:40]}  {p['from']} -> {p['to']}  ({p['kind']}, {p['gain']:+.2f})")
+
+if __name__ == "__main__":
+    os.makedirs(path("reports"), exist_ok=True)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    try:
+        {"auth": auth, "collect": collect, "track": track, "plan": plan, "apply": apply, "report": report,
+         "daily": daily, "install-tasks": install_tasks, "serve": serve, "status": status, "purge": purge}[cmd]()
+    except KeyError:
+        sys.exit(__doc__)
+    except Exception as e:
+        log(f"{cmd} failed: {e}"); raise
