@@ -1,7 +1,3 @@
 @echo off
-rem Opens the PMST Insights dashboard. The server normally runs on its own (task "PMST insights dashboard",
-rem starts at logon, restarted within 5 minutes if it stops); this starts it now if it is not up.
-cd /d "%~dp0"
-schtasks /run /tn "PMST insights dashboard" >nul 2>&1 || start "" "D:\pmst-services\automation\venv\Scripts\pythonw.exe" insights.py serve
-timeout /t 2 /nobreak >nul
-start "" http://127.0.0.1:8765
+rem Same as the "PMST Insights" desktop icon: restart the dashboard server (no window) and open it.
+start "" "D:\pmst-services\automation\venv\Scripts\pythonw.exe" "%~dp0insights.py" open

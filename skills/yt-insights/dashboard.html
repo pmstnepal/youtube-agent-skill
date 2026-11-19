@@ -402,7 +402,7 @@ async function renderReport(week) {
   $("recs").innerHTML = r ? r.recommendations.map(x => `<li>${esc(x)}</li>`).join("") : "";
 }
 
-const TASK_LABEL = { track: "Insights: track (every 3 h)", daily: "Insights: collect + apply (daily)", weekly: "Insights: weekly report", playlist: "Playlist automation", dashboard: "This dashboard (logon + 5-min check)" };
+const TASK_LABEL = { track: "Insights: track (every 3 h)", daily: "Insights: collect + apply (daily)", weekly: "Insights: weekly report", playlist: "Playlist automation" };
 const local = iso => iso ? new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
 function renderTasks() {
   const t = S.tasks || {};

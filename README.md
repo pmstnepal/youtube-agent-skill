@@ -84,7 +84,7 @@ python3 skills/yt-host/ai_particles.py ai.wav out.mp4           # the AI as a 3D
 python3 skills/yt-host/logo.py in.mp4 out.mp4 --outro          # animated logo: --intro, --outro, --badge
 python3 skills/yt-review/review.py script timeline.json      # seven-lens script review
 python3 skills/yt-review/review.py cut ep.mp4 --sheet s.jpg  # the cut: loudness, stillness, safe zones
-skills/yt-insights/dashboard.cmd                              # insights dashboard -> http://127.0.0.1:8765
+skills/yt-insights/dashboard.cmd                              # insights dashboard (or the "PMST Insights" desktop icon)
 ```
 
 ## The fine print

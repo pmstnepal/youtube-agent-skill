@@ -8,7 +8,9 @@
     python insights.py report      -> weekly report (reports/<year>-W<week>.json) + plan
     python insights.py daily       -> collect + apply (what the 04:00 task runs)
     python insights.py install-tasks -> register the track / daily / weekly Windows tasks
-    python insights.py serve       -> local dashboard on http://127.0.0.1:8765 (also runs/schedules the playlist automation)
+    python insights.py open        -> (re)start the dashboard without a window and open it - what the desktop icon runs
+    python insights.py shortcut    -> create the "PMST Insights" desktop icon
+    python insights.py serve       -> the dashboard server itself, http://127.0.0.1:8765 (exits after 30 idle minutes)
     python insights.py status      -> one screen: data age, slots, proposals
 
 Data lives in data/insights/ (JSON, editable; config.json and channels.json are meant to be hand-edited too).
@@ -614,7 +616,6 @@ TASKS = {
     "daily": ("PMST insights daily", f'"{ME}" daily', HERE),
     "weekly": ("PMST insights weekly", f'"{ME}" report', HERE),
     "playlist": ("PMST playlist automation", "main.py", AUTOMATION),
-    "dashboard": ("PMST insights dashboard", f'"{ME}" serve', HERE),
 }
 PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"      # no console window - for the always-on dashboard
 
@@ -639,17 +640,68 @@ def install_tasks():
     register("track", f"(New-ScheduledTaskTrigger -Once -At '{start}' -RepetitionInterval (New-TimeSpan -Hours 3))")
     register("daily", "(New-ScheduledTaskTrigger -Daily -At '04:00')")
     register("weekly", "(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00')")
-    install_dashboard()
-    log("tasks: insights track / daily / weekly / dashboard installed")
+    log("tasks: insights track / daily / weekly installed")
 
-def install_dashboard():
-    """Dashboard server: starts at logon, no window, and a 5-minute check restarts it if it died
-    (IgnoreNew makes the check a no-op while it is running; serve() also exits if the port is taken)."""
-    now_ = dt.datetime.now().strftime("%Y-%m-%dT%H:%M:00")
-    register("dashboard", f"@((New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"), "
-                          f"(New-ScheduledTaskTrigger -Once -At '{now_}' -RepetitionInterval (New-TimeSpan -Minutes 5)))",
-             exe=PYW, limit="([TimeSpan]::Zero)")
-    ps(f"Start-ScheduledTask -TaskName '{TASKS['dashboard'][0]}'")
+# ---------------------------------------------------------------- dashboard launcher (desktop icon)
+
+PORT = 8765
+IDLE_MINUTES = 30                                    # the open page polls every minute; closed tab -> server exits
+
+def _up():
+    import urllib.request
+    try:
+        urllib.request.urlopen(f"http://127.0.0.1:{PORT}/api/ping", timeout=2); return True
+    except Exception:
+        return False
+
+def open_dashboard():
+    """What the desktop icon runs: stop any running server, start a fresh one (no window), open the browser."""
+    import subprocess, urllib.request, webbrowser, time
+    if _up():
+        try:
+            urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{PORT}/api/shutdown", data=b"{}",
+                                                          headers={"X-PMST": "1"}), timeout=3)
+        except Exception:
+            pass
+        for _ in range(20):
+            if not _up():
+                break
+            time.sleep(0.25)
+    if _up():                                   # hung server: stop it the hard way
+        ps("Get-CimInstance Win32_Process | Where-Object { $_.Name -like 'python*' -and $_.CommandLine -like '*insights.py*serve*' } "
+           "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+        time.sleep(1)
+    flags = 0x00000008 | 0x00000200 | 0x08000000    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    subprocess.Popen([PYW, ME, "serve"], cwd=HERE, creationflags=flags, close_fds=True)
+    for _ in range(40):
+        if _up():
+            break
+        time.sleep(0.25)
+    webbrowser.open(f"http://127.0.0.1:{PORT}/")
+
+def make_icon():
+    """dashboard.ico: the PMST red dot with a small bar chart."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGBA", (256, 256), (0, 0, 0, 0)); d = ImageDraw.Draw(img)
+    d.ellipse((8, 8, 248, 248), fill=(254, 82, 82, 255))
+    for i, h in enumerate((70, 120, 95, 160)):
+        x = 58 + i * 38
+        d.rounded_rectangle((x, 196 - h, x + 26, 196), radius=6, fill=(255, 255, 255, 255))
+    out = os.path.join(HERE, "dashboard.ico")
+    img.save(out, sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+    return out
+
+def shortcut():
+    """'PMST Insights' on the desktop: starts (or restarts) the dashboard and opens it."""
+    icon = os.path.join(HERE, "dashboard.ico")
+    if not os.path.exists(icon):
+        icon = make_icon()                      # needs Pillow (system Python has it; the automation venv does not)
+    ps(f"""$d = [Environment]::GetFolderPath('Desktop')
+$s = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'PMST Insights.lnk'))
+$s.TargetPath = '{PYW}'; $s.Arguments = '"{ME}" open'; $s.WorkingDirectory = '{HERE}'
+$s.IconLocation = '{icon},0'; $s.Description = 'Start (or restart) the PMST Insights dashboard and open it'
+$s.Save()""")
+    log("shortcut: 'PMST Insights' created on the desktop")
 
 def daily():
     collect()
@@ -753,12 +805,14 @@ def state():
         "tasks": task_info(), "playlist": playlist_state(),
     }
 
-def serve(port=8765):
+def serve(port=PORT):
+    import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    seen = {"t": time.time()}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
-            pass
+            seen["t"] = time.time()                   # every request counts as "someone is looking"
 
         def send(self, code, body, ctype="application/json"):
             data = body if isinstance(body, bytes) else json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -766,6 +820,8 @@ def serve(port=8765):
             self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data)
 
         def do_GET(self):
+            if self.path == "/api/ping":
+                return self.send(200, {"ok": True})
             if self.path in ("/", "/index.html"):
                 return self.send(200, open(os.path.join(HERE, "dashboard.html"), "rb").read(), "text/html")
             if self.path == "/api/state":
@@ -780,6 +836,10 @@ def serve(port=8765):
                 return self.send(403, {"error": "forbidden"})
             n = int(self.headers.get("Content-Length") or 0)
             body = json.loads(self.rfile.read(n) or b"{}")
+            if self.path == "/api/shutdown":
+                self.send(200, {"ok": True})
+                threading.Thread(target=srv.shutdown, daemon=True).start()
+                return
             if self.path == "/api/config":
                 cfg = load("config.json", {})
                 for k in ("auto_approve", "explore_rate", "horizon_days", "min_hours_ahead", "min_gain", "max_moves_per_week", "slots", "groups"):
@@ -849,7 +909,15 @@ def serve(port=8765):
     try:
         srv = ThreadingHTTPServer(("127.0.0.1", port), H)
     except OSError:
-        return                                  # already running (the 5-minute check, or dashboard.cmd) - nothing to do
+        return                                  # already running - nothing to do
+
+    def idle_watch():
+        """Exit once nobody has looked for IDLE_MINUTES (the open page polls every minute) and no job runs."""
+        while True:
+            time.sleep(60)
+            if not JOBS["running"] and time.time() - seen["t"] > IDLE_MINUTES * 60:
+                log(f"dashboard: idle {IDLE_MINUTES} min, stopping"); srv.shutdown(); return
+    threading.Thread(target=idle_watch, daemon=True).start()
     log(f"dashboard: serving on http://127.0.0.1:{port}")
     print(f"dashboard: http://127.0.0.1:{port}", flush=True)
     srv.serve_forever()
@@ -869,7 +937,8 @@ if __name__ == "__main__":
     cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
     try:
         {"auth": auth, "collect": collect, "track": track, "plan": plan, "apply": apply, "report": report,
-         "daily": daily, "install-tasks": install_tasks, "serve": serve, "status": status, "purge": purge}[cmd]()
+         "daily": daily, "install-tasks": install_tasks, "serve": serve, "open": open_dashboard, "shortcut": shortcut,
+         "status": status, "purge": purge}[cmd]()
     except KeyError:
         sys.exit(__doc__)
     except Exception as e:

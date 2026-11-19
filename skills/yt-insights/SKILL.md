@@ -24,7 +24,9 @@ All commands use the automation venv (it has the Google client libraries):
 
 ```bash
 PY=D:/pmst-services/automation/venv/Scripts/python.exe
-$PY insights.py serve           # dashboard -> http://127.0.0.1:8765  (or double-click dashboard.cmd)
+$PY insights.py open            # dashboard: (re)start the server, no window, open the browser
+                                #   = the "PMST Insights" desktop icon (insights.py shortcut) or dashboard.cmd
+                                #   the server is started on demand only and exits after 30 idle minutes
 $PY insights.py status          # slot table + open proposals, no network
 $PY insights.py collect         # refresh everything now
 $PY insights.py plan            # re-plan proposals
@@ -38,7 +40,6 @@ $PY insights.py auth            # one-time browser sign-in (token: ~/.claude/you
 
 | Task | When | Does |
 |---|---|---|
-| PMST insights dashboard | at logon + a check every 5 min | the dashboard server, no window (`pythonw`); the check restarts it if it died and is a no-op while it runs |
 | PMST insights track | every 3 h | view snapshots of Shorts (ours + peers) in their first 72 h |
 | PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times) + apply approved proposals |
 | PMST insights weekly | Mon 07:00 | weekly report + new proposals |
