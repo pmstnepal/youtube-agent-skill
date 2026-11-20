@@ -47,18 +47,20 @@ DEFAULT_CONFIG = {
     "min_gain": 0.10,               # ln-units a move must win (0.10 ~ +10 % expected early views)
     "max_moves_per_week": 4,
     "min_evidence": 2,              # Shorts a slot needs before the planner moves anything onto it (tests excepted)
+    "exclude_from_timing": ["tihar", "dashain", "festival", "news"],   # event-driven groups: their spike is the event, not the day
     "prior_strength": 2.0,          # how many Shorts' worth the activity prior counts for
     "obs_sd": 0.6,                  # spread of a single Short's score
     "slots": [                      # candidate publish times, Nepal time
         {"id": "wed-1845", "day": "Wed", "npt": "18:45"}, {"id": "sat-1845", "day": "Sat", "npt": "18:45"},
         {"id": "sun-1845", "day": "Sun", "npt": "18:45"}, {"id": "fri-1845", "day": "Fri", "npt": "18:45"},
-        {"id": "tue-1845", "day": "Tue", "npt": "18:45"}, {"id": "thu-2015", "day": "Thu", "npt": "20:15"},
+        {"id": "thu-2015", "day": "Thu", "npt": "20:15"},
         {"id": "sat-1245", "day": "Sat", "npt": "12:45"}, {"id": "sun-0745", "day": "Sun", "npt": "07:45"},
     ],
     "groups": {                     # title regex -> song/series, so a song's strength is not credited to a slot
         "baini": "baini|selin", "garibi": "garibi", "mahasagar": "maha ?sagar|nima rumba",
         "kancha": "kancha", "9to5": "9 to 5", "prashant": "prashant", "askai": "asked ai|i asked",
-        "tihar": "tihar|deusi|bhailo", "news": "ground stop|grounded|grounds|faa|news update",
+        "tihar": "tihar|deusi|bhailo", "dashain": "dashain|dasain|vijaya dashami",
+        "festival": "losar|holi|teej|chhath|new year|naya barsha|lhosar", "news": "ground stop|grounded|grounds|faa|news update",
     },
 }
 
@@ -342,7 +344,7 @@ def scores(cfg):
     vids, first2 = load("videos.json", {}), load("first2.json", {})
     rows = []
     for v in vids.values():
-        if not v["short"] or v["privacy"] != "public":
+        if not v["short"] or v["privacy"] != "public" or v["group"] in cfg.get("exclude_from_timing", []):
             continue
         pub = ts(v["publishedAt"])
         if now() - pub < dt.timedelta(hours=48):

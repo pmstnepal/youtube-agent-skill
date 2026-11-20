@@ -72,7 +72,10 @@ are re-fetched daily. Keep it that way - add new raw data only with the same pur
 - **Score of a Short** = ln((first-48h views + 10) / (channel median + 10)), minus a leave-one-out,
   shrunk average for its song group (Baini always outdraws 9 to 5; that is the song, not the slot).
   First-48h views come from snapshots when they bracket 48 h, else Analytics day 0 + day 1.
-- **Slot** = weekday + Nepal time from `config.slots` (a publish time within 90 min counts).
+- **Slot** = weekday + Nepal time from `config.slots` (a publish time within 90 min counts). Tuesday is not a
+  candidate: its one data point was a Tihar Short.
+- **Event Shorts are left out of timing** (`exclude_from_timing`: tihar, dashain, festival, news) - their
+  spike is the festival or the news, not the day. They still show in the dashboard tables.
 - **Prior** per slot = 0.5 · ln(comment activity in the 3 h after the slot / average 3 h), ours + 2 × peers,
   weight `prior_strength` Shorts. Posterior mean = (k·prior + Σ scores) / (k + n), sd = obs_sd / √(k + n).
 - **Planner**: the scheduled Shorts in (now + min_hours_ahead, now + horizon_days] keep their order
