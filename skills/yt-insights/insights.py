@@ -563,10 +563,17 @@ def peer_summary():
 
 def recommendations(cfg, table, sc, hm, peers):
     rec = []
-    top = table[0] if table else None
-    if top:
-        rec.append(f"Best-scoring slot: {top['day']} {top['npt']} NPT (score {top['mean']:+.2f}, {top['n']} Shorts of evidence).")
-    thin = [s for s in table if s["n"] < 2]
+    need = cfg.get("min_evidence", 2)
+    solid = [s for s in table if s["n"] >= need]
+    if solid:
+        top = solid[0]
+        rec.append(f"Best-scoring slot: {top['day']} {top['npt']} NPT (score {top['mean']:+.2f}, "
+                   f"{top['n']} Shorts of evidence).")
+    elif table:
+        top = table[0]
+        rec.append(f"No slot has {need}+ Shorts of evidence yet - keep the base cadence. Leading on thin data: "
+                   f"{top['day']} {top['npt']} NPT ({top['mean']:+.2f}, {top['n']} Short{'s' if top['n'] != 1 else ''}).")
+    thin = [s for s in table if s["n"] < need]
     if thin:
         rec.append("Little evidence yet for: " + ", ".join(f"{s['day']} {s['npt']}" for s in thin)
                    + " - the planner spends part of its moves testing these.")
