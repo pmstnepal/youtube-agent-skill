@@ -629,7 +629,7 @@ function renderNews() {
   const aw = N.awaiting || [];
   $("n-awaiting").innerHTML = aw.length ? `<tr><th>Status</th><th>Title</th><th>Why</th><th>Created</th></tr>` + aw.map(a => `<tr>
       <td><span class="pill ${a.bucket === "not_recommended" ? "bad" : "warn"}">${esc(AW[a.bucket] || a.bucket || "held")}</span></td>
-      <td>${esc(a.title)}<br><span class="meta">${esc(a.slug)}</span></td><td>${esc(a.reason)}</td><td>${a.created ? esc(local(a.created)) : ""}</td></tr>`).join("")
+      <td>${esc(a.title)}<br><span class="meta">${esc(a.slug)}</span></td><td>${esc(a.reason)}${a.check ? `<br><span class="meta">Check: ${esc(a.check)}</span>` : ""}</td><td>${a.created ? esc(local(a.created)) : ""}</td></tr>`).join("")
     : `<tr><td class="meta">Nothing waiting.</td></tr>`;
 }
 function runNote(r) {

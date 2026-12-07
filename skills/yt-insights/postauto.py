@@ -505,7 +505,8 @@ def awaiting_owner(runs_dir, limit=50):
         slug = _s(a.get("slug"), 300)
         rows.append({"id": _s(a.get("id") or a.get("article_id"), 64), "title": _s(a.get("title"), 300), "slug": slug,
                      "bucket": _s(a.get("bucket"), 40), "reason": _s(a.get("reason") or a.get("owner_reason"), 600),
-                     "created": _s(a.get("created") or a.get("createdAt"), 40), "review_run": _s(a.get("review_run") or a.get("review_run_id"), 40)})
+                     "created": _s(a.get("created") or a.get("createdAt"), 40), "review_run": _s(a.get("review_run") or a.get("review_run_id"), 40),
+                     "check": _s(a.get("check"), 400)})
     return rows
 
 def recent_runs(runs_dir, limit=10):

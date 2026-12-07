@@ -160,6 +160,7 @@ class RunsTests(unittest.TestCase):
         rows = PA.awaiting_owner(self.runs)
         self.assertEqual(len(rows), 2); self.assertEqual(len(rows[0]["title"]), 300)
         self.assertNotIn("extra", rows[0]); self.assertEqual(rows[1]["title"], "")
+        self.assertEqual(rows[0]["check"], "")
 
     def test_traversal_blocked(self):
         ok = PA.safe_run_file(self.runs, "20261206T232838Z", "preview_a.html")
