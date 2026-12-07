@@ -119,7 +119,7 @@ a { color: var(--pos); }
 <main id="view-news" style="display:none">
   <section class="card">
     <div class="row" style="justify-content:space-between">
-      <div><h2>Post Automation</h2><p class="sub">Runs on this PC only, against the production site. Dry run and Advisory never publish or change anything. Live and Enforce ask for confirmation.</p></div>
+      <div><h2>Post Automation</h2><p class="sub">Runs on this PC only, against the production site. Dry run never publishes. Live and Run review ask for confirmation.</p></div>
       <div class="row"><span id="n-pause-state" class="pill"></span><button id="n-pause">Pause all PMST tasks</button><button id="n-refresh">Refresh</button></div>
     </div>
   </section>
@@ -138,11 +138,7 @@ a { color: var(--pos); }
   </section>
   <section class="card span-6">
     <h2>Review <span id="n-rrun-pill" class="pill"></span></h2>
-    <p class="sub">Checks the pending articles. Advisory only reports; Enforce publishes the ones that pass.</p>
-    <div class="row">
-      <label><input type="radio" name="r-mode" value="advisory" checked> Advisory</label>
-      <label><input type="radio" name="r-mode" value="enforce"> Enforce</label>
-    </div>
+    <p class="sub">One flow: bot posts are fixed and published; real users' posts are published if qualified, otherwise only flagged (never edited).</p>
     <div class="row" style="margin-top:10px"><button class="primary" id="r-run">Run review</button></div>
     <h3>Schedule</h3><div id="n-sched-rv"></div>
     <h3>Log</h3><pre class="log" id="n-log-rv"></pre>
@@ -555,7 +551,7 @@ function newsParams() {
 }
 function schedHtml(k, j) {
   const s = j.saved, t = j.task, p = s.params, pl = k === "nd"
-    ? `${p.categories.join(", ")} · ${p.per_category}/category · ${p.mode === "live" ? "LIVE" : "dry run"}` : p.mode;
+    ? `${p.categories.join(", ")} · ${p.per_category}/category · ${p.mode === "live" ? "LIVE" : "dry run"}` : "review (no mode)";
   return `<p class="meta">Task: ${t ? `<span class="pill ${t.state === "Disabled" ? "warn" : "good"}">${esc(t.state)}</span> next ${local(t.next)}, last ${local(t.last)}` : "not installed"}<br>Saved parameters for scheduled runs: ${esc(pl)}</p>
    <div class="row"><label><input type="checkbox" id="s-${k}-on" ${s.enabled ? "checked" : ""}> Enabled</label>
    <select id="s-${k}-kind"><option value="times" ${s.every_hours ? "" : "selected"}>daily at</option><option value="every" ${s.every_hours ? "selected" : ""}>every N hours</option></select>
@@ -565,9 +561,9 @@ function schedHtml(k, j) {
 }
 async function saveSched(k) {
   const every = $(`s-${k}-kind`).value === "every";
-  const params = k === "nd" ? newsParams() : { mode: val("r-mode") };
+  const params = k === "nd" ? newsParams() : {};
   if (k === "nd" && params.mode === "live") { if (!confirm("Scheduled runs will publish pending posts to the live site with these parameters. Continue?")) return; params.confirm = "LIVE"; }
-  if (k === "rv" && params.mode === "enforce") { if (!confirm("Scheduled review will publish articles that pass. Continue?")) return; params.confirm = "ENFORCE"; }
+  if (k === "rv" && $(`s-${k}-on`).checked) { if (!confirm("Scheduled review will publish bot posts and qualified user posts. Continue?")) return; params.confirm = "REVIEW"; }
   const body = { enabled: $(`s-${k}-on`).checked, params };
   if (every) body.every_hours = +$(`s-${k}-hours`).value; else body.times = $(`s-${k}-times`).value.split(",").map(x => x.trim()).filter(Boolean);
   await api(`/api/news/schedule/${NJ[k]}`, body); loadNews();
@@ -591,15 +587,15 @@ function renderNews() {
   $("n-runs").innerHTML = `<tr><th>Time</th><th>Kind</th><th>Mode</th><th>Target</th><th>Topics</th><th>Written</th><th>Posted</th><th>Refused</th><th>Decisions</th><th>Cost</th><th>Files</th></tr>` +
     N.runs.map(r => `<tr><td>${local(r.time)}</td><td>${r.kind}</td><td>${esc(r.mode)}</td><td>${esc(r.target)}</td><td>${r.topics ?? ""}</td><td>${r.written ?? ""}</td>
       <td>${(r.posted || []).map(p => `${esc(p.status)} <span class="meta">${esc(p.id || "")}<br>${esc(p.slug || "")}</span>`).join("<br>")}</td>
-      <td>${r.gate_refusals ?? ""}</td><td>${r.decisions ? Object.entries(r.decisions).map(([a, b]) => `${esc(a)}: ${b}`).join(", ") : ""}</td>
+      <td>${r.gate_refusals ?? ""}</td><td>${r.articles && r.kind === "review" ? r.articles.map(x => `${esc(x.outcome || x.decision)} <span class="meta">${esc(x.slug || x.id || "")}</span>`).join("<br>") : ""}</td>
       <td>${r.cost == null ? "" : "$" + Number(r.cost).toFixed(3)}</td><td>${r.files.map(f => link(r, f)).join(" ")}</td></tr>`).join("");
 }
 async function loadNews() { N = await api("/api/news/state"); renderNews(); if (N && Object.values(N.jobs).some(j => j.running)) setTimeout(loadNews, 4000); }
 $("n-run").onclick = async () => { const p = newsParams();
   if (p.mode === "live") { if (!confirm(`LIVE: write and publish up to ${p.per_category} pending post(s) per category (${p.categories === "all" ? "all three" : p.categories.join(", ")}) to the production site. Continue?`)) return; p.confirm = "LIVE"; }
   await api(`/api/news/run/${NJ.nd}`, p); setTimeout(loadNews, 800); };
-$("r-run").onclick = async () => { const p = { mode: val("r-mode") };
-  if (p.mode === "enforce") { if (!confirm("ENFORCE: the review publishes articles that pass and may edit or reject others on the production site. Continue?")) return; p.confirm = "ENFORCE"; }
+$("r-run").onclick = async () => { if (!confirm("Run review: fixes and publishes bot posts, publishes qualified user posts, flags the rest (user posts are never edited) on the production site. Continue?")) return;
+  const p = { confirm: "REVIEW" };
   await api(`/api/news/run/${NJ.rv}`, p); setTimeout(loadNews, 800); };
 $("n-pause").onclick = async () => { const pause = !(N && N.paused);
   if (pause && !confirm("Disable every PMST scheduled task (YouTube and news) until resumed?")) return;

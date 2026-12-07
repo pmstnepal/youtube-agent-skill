@@ -7,7 +7,6 @@ import collections, datetime as dt, json, os, re, subprocess, threading
 
 CATEGORIES = ("entertainment", "nepal-news", "sports")          # site slugs, canonical order
 NEWS_MODES = ("dry", "live")
-REVIEW_MODES = ("advisory", "enforce")
 PER_CATEGORY_MIN, PER_CATEGORY_MAX = 1, 5
 NEWS_JOBS = ("news-newsdesk", "news-review")
 LOG_LINES = 200
@@ -77,16 +76,17 @@ def newsdesk_args(p, confirmed=False):
             "--categories", ",".join(c["categories"]), "--per-category", str(c["per_category"])]
 
 def clean_review(p, confirmed=False):
+    """One flow, no modes. It can publish, so it needs confirm == 'REVIEW' unless confirmed (a saved schedule)."""
     p = p or {}
-    mode = p.get("mode", "advisory")
-    if mode not in REVIEW_MODES:
-        raise ValueError("mode must be advisory or enforce")
-    if mode == "enforce" and not confirmed and p.get("confirm") != "ENFORCE":
-        raise ValueError("enforce mode needs confirm: ENFORCE")
-    return {"mode": mode}
+    if "mode" in p:
+        raise ValueError("review has no mode any more (advisory/enforce removed); send confirm: REVIEW only")
+    if not confirmed and p.get("confirm") != "REVIEW":
+        raise ValueError("review needs confirm: REVIEW")
+    return {}
 
 def review_args(p, confirmed=False):
-    return ["--target", "prod", "--" + clean_review(p, confirmed)["mode"]]
+    clean_review(p, confirmed)
+    return ["--target", "prod"]
 
 BUILDERS = {"news-newsdesk": (newsdesk_args, clean_newsdesk), "news-review": (review_args, clean_review)}
 
@@ -135,7 +135,8 @@ def save_schedule(registry, tasks, job, body):
     """body: enabled, times | every_hours, params{categories, per_category, mode, confirm}. Returns the saved dict."""
     if job not in BUILDERS or job not in registry:
         raise ValueError("unknown job")
-    params = BUILDERS[job][1](body.get("params") or {})
+    raw = body.get("params") or {}
+    params = BUILDERS[job][1](raw, confirmed=(job == "news-review" and not body.get("enabled")))
     saved = {"enabled": bool(body.get("enabled")), "params": params,
              "times": body.get("times") if body.get("every_hours") is None else None,
              "every_hours": body.get("every_hours")}
@@ -150,14 +151,16 @@ def save_schedule(registry, tasks, job, body):
     cfg = _hooks["load"]("config.json", {})
     cfg.setdefault("news", {})[job] = saved
     _hooks["save"]("config.json", cfg)
-    _hooks["log"](f"post automation: schedule {job} {'on' if saved['enabled'] else 'off'} mode={params['mode']}")
+    _hooks["log"](f"post automation: schedule {job} {'on' if saved['enabled'] else 'off'} mode={params.get('mode', '-')}")
     return saved
 
 def saved_settings(job):
     s = _hooks["load"]("config.json", {}).get("news", {}).get(job)
     if s:
+        if job == "news-review" and isinstance(s.get("params"), dict):
+            s = {**s, "params": {k: v for k, v in s["params"].items() if k not in ("mode", "confirm")}}   # migrate: drop old advisory/enforce
         return s
-    default = {"mode": "advisory"} if job == "news-review" else {"categories": list(CATEGORIES), "per_category": 1, "mode": "dry"}
+    default = {} if job == "news-review" else {"categories": list(CATEGORIES), "per_category": 1, "mode": "dry"}
     return {"enabled": False, "params": default, "times": ["07:30"], "every_hours": None}
 
 def pause_all(task_names, paused):
@@ -190,6 +193,36 @@ def _json(p):
     except (OSError, ValueError):
         return None
 
+def task_mode(task_name):
+    """Mode of a registered review task from its action command line: legacy --advisory = report-only, else review."""
+    try:
+        out = _hooks["ps"](f"$t = Get-ScheduledTask -TaskName '{task_name}' -ErrorAction SilentlyContinue; "
+                           "if ($t) {{ ($t.Actions | ForEach-Object {{ $_.Execute + ' ' + $_.Arguments }}) -join ' ' }}".replace("{{", "{").replace("}}", "}"))
+    except Exception:
+        return None
+    if not out or not out.strip():
+        return None
+    return "report-only (legacy --advisory)" if "--advisory" in out else "review"
+
+def _report_only(r):
+    return "report" in str(r.get("mode", "")).lower() or r.get("report_only") is True
+
+_DECISIONS = {"publish": "published", "fix_then_publish": "fixed+published", "flag_for_author": "flagged", "hold": "held"}
+
+def _outcome(a, report_only=False):
+    """Decision -> outcome, only if the run wrote it (PATCH 200 = published, PUT 200 = flagged); else 'would be ...' / 'failed'."""
+    d = a.get("decision")
+    if d not in _DECISIONS:
+        return f"unknown ({d})"
+    o = _DECISIONS[d]
+    if o == "held":
+        return o
+    if report_only:
+        return f"would be {o}"
+    op = "PATCH" if o != "flagged" else "PUT"
+    ok = any(isinstance(h, dict) and op in str(h.get("op", "")).upper() and h.get("http") == 200 for h in (a.get("actions") or a.get("http") or []))
+    return o if ok else "failed"
+
 def recent_runs(runs_dir, limit=10):
     if not os.path.isdir(runs_dir):
         return []
@@ -207,10 +240,11 @@ def recent_runs(runs_dir, limit=10):
             if r is None:
                 continue
             arts = r.get("articles", [])
-            row.update({"kind": "review", "mode": r.get("mode"), "target": r.get("target"), "cost": r.get("spent_usd"),
+            row.update({"kind": "review", "mode": r.get("mode") or "review", "target": r.get("target"), "cost": r.get("spent_usd"),
                         "exit": r.get("exit_code"),
                         "decisions": dict(collections.Counter(a.get("decision") for a in arts)),
-                        "articles": [{"id": a.get("id"), "slug": a.get("slug"), "decision": a.get("decision")} for a in arts]})
+                        "articles": [{"id": a.get("id"), "slug": a.get("slug"), "decision": a.get("decision"),
+                                 "outcome": _outcome(a, _report_only(r))} for a in arts]})
         else:
             s = _json(os.path.join(d, "summary.json"))
             if s is None:

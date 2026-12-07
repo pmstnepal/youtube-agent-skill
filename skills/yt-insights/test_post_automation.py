@@ -54,14 +54,28 @@ class ArgTests(unittest.TestCase):
             PA.newsdesk_args({"mode": "dry; calc"})
 
     def test_review(self):
-        self.assertEqual(PA.review_args({}), ["--target", "prod", "--advisory"])
-        with self.assertRaises(ValueError):
-            PA.review_args({"mode": "enforce"})
-        self.assertEqual(PA.review_args({"mode": "enforce", "confirm": "ENFORCE"}), ["--target", "prod", "--enforce"])
-        with self.assertRaises(ValueError):
-            PA.review_args({"mode": "enforce", "confirm": "LIVE"})
-        with self.assertRaises(ValueError):
-            PA.review_args({"mode": "x"})
+        self.assertEqual(PA.review_args({"confirm": "REVIEW"}), ["--target", "prod"])
+        for bad in ({}, {"confirm": "ENFORCE"}, {"confirm": "LIVE"}, {"mode": "advisory", "confirm": "REVIEW"},
+                    {"mode": "enforce", "confirm": "REVIEW"}, {"mode": "x", "confirm": "REVIEW"}):
+            with self.assertRaises(ValueError):
+                PA.review_args(bad)
+
+    def test_review_outcomes_from_real_shape(self):
+        mk = lambda d, op, code: {"id": d, "decision": d, "actions": [{"op": op, "http": code}] if op else []}
+        arts = [mk("publish", "PATCH", 200), mk("fix_then_publish", "PATCH", 500),
+                mk("flag_for_author", "PUT", 200), mk("hold", None, None), mk("weird", None, None)]
+        self.assertEqual([PA._outcome(a) for a in arts], ["published", "failed", "flagged", "held", "unknown (weird)"])
+        self.assertEqual(PA._outcome(arts[1], True), "would be fixed+published")
+        self.assertEqual(PA._outcome({"decision": "publish", "http": [{"op": "PATCH status", "http": 200}]}), "published")
+        self.assertTrue(PA._report_only({"run_id": "r", "target": "prod", "mode": "report-only", "articles": arts}))
+
+    def test_review_schedule_migration(self):
+        old = {"news": {"news-review": {"enabled": False, "params": {"mode": "enforce", "confirm": "ENFORCE"}, "times": ["07:30"], "every_hours": None}}}
+        with mock.patch.dict(PA._hooks, {"load": lambda *a: old}):
+            self.assertEqual(PA.saved_settings("news-review")["params"], {})
+        with mock.patch.dict(PA._hooks, {"load": lambda *a: {}}):
+            s = PA.saved_settings("news-review")
+        self.assertFalse(s["enabled"]); self.assertEqual(s["params"], {})
 
     def test_trigger_validation(self):
         self.assertIn("-Hours 6", PA.trigger_ps(every_hours=6))
@@ -136,7 +150,7 @@ class LockTests(unittest.TestCase):
         with mock.patch("subprocess.Popen", return_value=proc) as pop:
             c1, _ = PA.start(ins.REGISTRY, "news-newsdesk", {})
             c2, b2 = PA.start(ins.REGISTRY, "news-newsdesk", {})
-            c3, _ = PA.start(ins.REGISTRY, "news-review", {})      # a different job is independent
+            c3, _ = PA.start(ins.REGISTRY, "news-review", {"confirm": "REVIEW"})      # a different job is independent
         self.assertEqual((c1, c2, c3), (200, 409, 200))
         self.assertEqual(pop.call_count, 2)
         argv = pop.call_args_list[0].args[0]
@@ -147,13 +161,15 @@ class LockTests(unittest.TestCase):
     def test_restart_allowed_after_finish(self):
         proc = mock.Mock(); proc.poll.return_value = 0
         with mock.patch("subprocess.Popen", return_value=proc):
-            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {})[0], 200)
-            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {})[0], 200)
+            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {"confirm": "REVIEW"})[0], 200)
+            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {"confirm": "REVIEW"})[0], 200)
 
     def test_invalid_params_never_spawn(self):
         with mock.patch("subprocess.Popen") as pop:
             self.assertEqual(PA.start(ins.REGISTRY, "news-newsdesk", {"mode": "live"})[0], 400)
             self.assertEqual(PA.start(ins.REGISTRY, "news-review", {"mode": "enforce"})[0], 400)
+            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {"mode": "advisory", "confirm": "REVIEW"})[0], 400)
+            self.assertEqual(PA.start(ins.REGISTRY, "news-review", {})[0], 400)
             self.assertEqual(PA.start(ins.REGISTRY, "daily", {})[0], 404)
         pop.assert_not_called()
 
