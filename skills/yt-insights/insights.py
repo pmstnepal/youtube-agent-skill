@@ -874,7 +874,7 @@ def playlist_rule_run(action, body):
 # ---------------------------------------------------------------- dashboard server
 
 JOBS = {"running": None, "last": None}
-TOKEN = secrets.token_urlsafe(32)        # per process; injected into the served HTML, required on every non-GET (X-PMST-Token)
+PAGE_TOKEN = secrets.token_urlsafe(32)        # per process; injected into the served HTML, required on every non-GET (X-PMST-Token)
 
 def run_job(name, fn):
     if JOBS["running"]:
@@ -955,7 +955,7 @@ def serve(port=PORT):
                 ok = referer is not None and any(referer == o or referer.startswith(o + "/") for o in origins)
             if not ok:
                 self.send(403, {"error": "forbidden origin"}); return False
-            if not hmac.compare_digest((self.headers.get("X-PMST-Token") or "").encode(), TOKEN.encode()):
+            if not hmac.compare_digest((self.headers.get("X-PMST-Token") or "").encode(), PAGE_TOKEN.encode()):
                 self.send(403, {"error": "forbidden token"}); return False
             if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
                 self.send(403, {"error": "forbidden content type"}); return False
@@ -967,7 +967,7 @@ def serve(port=PORT):
             if self.path == "/api/ping":
                 return self.send(200, {"ok": True})
             if self.path in ("/", "/index.html"):
-                html = open(os.path.join(HERE, "dashboard.html"), "rb").read().replace(b"__PMST_TOKEN__", TOKEN.encode())
+                html = open(os.path.join(HERE, "dashboard.html"), "rb").read().replace(b"__PMST_TOKEN__", PAGE_TOKEN.encode())
                 return self.send(200, html, "text/html")
             if self.path == "/api/news/state":
                 return self.send(200, news_state())
@@ -982,6 +982,15 @@ def serve(port=PORT):
                     self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; img-src https: data:; style-src 'unsafe-inline'")
                     self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data); return
                 return self.send(200, data, "application/json" if p.endswith(".json") else "text/plain")
+            m = re.fullmatch(r"/api/news/brief-image/(\d{8}T\d{6}Z)/(img[1-5]\.(?:jpg|png|webp))", self.path)
+            if m:
+                p = postauto.safe_brief_image(REGISTRY, m.group(1), m.group(2))
+                if not p:
+                    return self.send(404, {"error": "not found"})
+                ct = {"jpg": "image/jpeg", "png": "image/png", "webp": "image/webp"}[p.rsplit(".", 1)[1]]
+                return self.send(200, open(p, "rb").read(), ct)
+            if self.path == "/api/news/briefs":
+                return self.send(200, postauto.list_briefs(REGISTRY, NEWS_RUNS))
             if self.path == "/api/state":
                 return self.send(200, state())
             m = re.fullmatch(r"/api/report/(\d{4}-W\d{2})", self.path)
@@ -1000,13 +1009,20 @@ def serve(port=PORT):
             self.send(200, {"ok": True, "saved": saved})
 
         def do_POST(self):
+            try:
+                n = max(0, int(self.headers.get("Content-Length") or 0))
+            except ValueError:
+                return self.send(400, {"error": "bad Content-Length"})
+            if n <= 1048576:
+                self._pre = self.rfile.read(n)       # read small bodies first so a 403 never leaves unread data (connection reset)
             if not self._guard():
                 return
             if not self._guard_write():
                 return
-            n = int(self.headers.get("Content-Length") or 0)
+            if n > postauto.MAX_BODY_BYTES:
+                return self.send(413, {"error": "request too large (60 MB max)"})
             try:
-                body = json.loads(self.rfile.read(n) or b"{}")
+                body = json.loads((self._pre if n <= 1048576 else self.rfile.read(n)) or b"{}")
             except ValueError:
                 return self.send(400, {"error": "bad json"})
             if not isinstance(body, dict):
@@ -1014,6 +1030,18 @@ def serve(port=PORT):
             m = re.fullmatch(r"/api/news/(run|schedule)/(news-newsdesk|news-review)", self.path)
             if m:
                 return self.news_post(m.group(1), m.group(2), body)
+            if self.path == "/api/news/brief":
+                try:
+                    brief, run = postauto.save_brief(REGISTRY, body)
+                except ValueError as e:
+                    return self.send(400, {"error": str(e)})
+                res = {"ok": True, "brief": brief, "started": None}
+                if run["run"]:
+                    code, r = postauto.start_brief(REGISTRY, brief["id"], run)
+                    res["started"] = r if code == 200 else None
+                    if code != 200:
+                        res["run_error"] = r.get("error")
+                return self.send(200, res)
             if self.path == "/api/news/pause":
                 try:
                     postauto.pause_all([t[0] for t in TASKS.values()], bool(body.get("paused")))

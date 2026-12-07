@@ -126,8 +126,7 @@ a { color: var(--pos); }
   <section class="card span-6">
     <h2>Create posts <span id="n-run-pill" class="pill"></span></h2>
     <p class="sub">Full flow: scout, gather, write, verify, publish as pending.</p>
-    <div class="row" id="n-cats"></div>
-    <div class="row" style="margin-top:8px"><label>Posts per category <input type="number" id="n-per" min="1" max="5" value="1" style="width:60px"></label></div>
+    <div id="n-cats"></div>
     <div class="row" style="margin-top:8px">
       <label><input type="radio" name="n-mode" value="dry" checked> Dry run</label>
       <label><input type="radio" name="n-mode" value="live"> Live (pending posts)</label>
@@ -142,6 +141,33 @@ a { color: var(--pos); }
     <div class="row" style="margin-top:10px"><button class="primary" id="r-run">Run review</button></div>
     <h3>Schedule</h3><div id="n-sched-rv"></div>
     <h3>Log</h3><pre class="log" id="n-log-rv"></pre>
+  </section>
+  <section class="card">
+    <h2>My story</h2>
+    <p class="sub">Give a topic, details, links and photos; the pipeline builds one article from them.</p>
+    <div class="row">
+      <label><input type="radio" name="b-cat" value="nepal-news" checked> News</label>
+      <label><input type="radio" name="b-cat" value="entertainment"> Entertainment</label>
+      <label><input type="radio" name="b-cat" value="sports"> Sports</label>
+    </div>
+    <div class="row" style="margin-top:8px">
+      <label><input type="radio" name="b-basis" value="research" checked> Research online</label>
+      <label><input type="radio" name="b-basis" value="original"> My own information</label>
+    </div>
+    <p class="meta" id="b-basis-note"></p>
+    <div style="margin-top:8px"><input type="text" id="b-topic" maxlength="200" placeholder="Topic (5-200 characters)" style="width:100%"></div>
+    <div style="margin-top:8px"><textarea id="b-details" maxlength="8000" rows="6" placeholder="Details" style="width:100%"></textarea>
+      <div class="meta"><span id="b-count">0</span> / 8000</div></div>
+    <div style="margin-top:8px"><textarea id="b-links" rows="3" placeholder="Links, one per line (max 10, http/https)" style="width:100%"></textarea></div>
+    <h3>Photos (up to 5, JPEG/PNG/WebP, 10 MB each)</h3>
+    <div id="b-photos"></div>
+    <div class="row" style="margin-top:8px">
+      <label><input type="radio" name="b-mode" value="dry" checked> Dry run</label>
+      <label><input type="radio" name="b-mode" value="live"> Live (pending post)</label>
+      <button class="primary" id="b-submit">Create story</button>
+    </div>
+    <h3>Recent stories</h3>
+    <div class="scroll"><table id="b-list"></table></div>
   </section>
   <section class="card">
     <h2>Last 10 runs</h2>
@@ -546,12 +572,13 @@ const NJ = { nd: "news-newsdesk", rv: "news-review" };
 let N = null;
 const val = n => document.querySelector(`input[name=${n}]:checked`).value;
 function newsParams() {
-  const sel = [...$("n-cats").querySelectorAll("input:checked")].map(i => i.value);
-  return { categories: sel.includes("all") || !sel.length ? "all" : sel, per_category: +$("n-per").value, mode: val("n-mode") };
+  const counts = {};
+  $("n-cats").querySelectorAll("input[type=checkbox]:checked").forEach(i => counts[i.value] = +$("n-cats").querySelector(`select[data-c="${i.value}"]`).value);
+  return { counts, mode: val("n-mode") };
 }
 function schedHtml(k, j) {
   const s = j.saved, t = j.task, p = s.params, pl = k === "nd"
-    ? `${p.categories.join(", ")} · ${p.per_category}/category · ${p.mode === "live" ? "LIVE" : "dry run"}` : "review (no mode)";
+    ? `${Object.entries(p.counts || {}).map(([k, v]) => k + " x" + v).join(", ")} · ${p.mode === "live" ? "LIVE" : "dry run"}` : "review (no mode)";
   return `<p class="meta">Task: ${t ? `<span class="pill ${t.state === "Disabled" ? "warn" : "good"}">${esc(t.state)}</span> next ${local(t.next)}, last ${local(t.last)}` : "not installed"}<br>Saved parameters for scheduled runs: ${esc(pl)}</p>
    <div class="row"><label><input type="checkbox" id="s-${k}-on" ${s.enabled ? "checked" : ""}> Enabled</label>
    <select id="s-${k}-kind"><option value="times" ${s.every_hours ? "" : "selected"}>daily at</option><option value="every" ${s.every_hours ? "selected" : ""}>every N hours</option></select>
@@ -568,31 +595,71 @@ async function saveSched(k) {
   if (every) body.every_hours = +$(`s-${k}-hours`).value; else body.times = $(`s-${k}-times`).value.split(",").map(x => x.trim()).filter(Boolean);
   await api(`/api/news/schedule/${NJ[k]}`, body); loadNews();
 }
+function nGate() { if (N) renderNews(); }
 function renderNews() {
   if (!N) return;
-  $("n-cats").innerHTML = [["all", "All three"], ...N.categories.map(c => [c, c])].map(([v, l]) =>
-    `<label><input type="checkbox" value="${v}" ${v === "all" ? "checked" : ""}> ${esc(l)}</label>`).join("");
-  $("n-cats").querySelectorAll("input").forEach(i => i.onchange = () => { const all = $("n-cats").querySelector("[value=all]");
-    if (i === all && i.checked) $("n-cats").querySelectorAll("input:not([value=all])").forEach(x => x.checked = false);
-    else if (i !== all && i.checked) all.checked = false; });
+  if (!$("n-cats").children.length) {
+    const L = { entertainment: "Entertainment", "nepal-news": "News", sports: "Sports" };
+    $("n-cats").innerHTML = ["entertainment", "nepal-news", "sports"].map(c => `<div class="row" style="margin:4px 0"><label style="min-width:140px"><input type="checkbox" value="${c}"> ${L[c]}</label>
+      <select data-c="${c}" disabled>${[1, 2, 3, 4, 5].map(n => `<option>${n}</option>`).join("")}</select></div>`).join("");
+    $("n-cats").querySelectorAll("input").forEach(i => i.onchange = () => { $("n-cats").querySelector(`select[data-c="${i.value}"]`).disabled = !i.checked; nGate(); });
+    $("n-cats").querySelectorAll("select").forEach(x => x.onchange = nGate); }
   for (const [k, id] of [["nd", "n-run-pill"], ["rv", "n-rrun-pill"]]) { const j = N.jobs[NJ[k]]; if (!j) continue;
     $(id).className = "pill " + (j.running ? "warn" : "good"); $(id).textContent = j.running ? "running" : "idle";
-    $(k === "nd" ? "n-run" : "r-run").disabled = j.running;
+    $(k === "nd" ? "n-run" : "r-run").disabled = j.running || (k === "nd" && !Object.keys(newsParams().counts).length);
     $(k === "nd" ? "n-sched-nd" : "n-sched-rv").innerHTML = schedHtml(k, j);
     $(`s-${k}-save`).onclick = () => saveSched(k);
     $(k === "nd" ? "n-log-nd" : "n-log-rv").textContent = j.log.join("\n"); }
   $("n-pause-state").className = "pill " + (N.paused ? "warn" : "good"); $("n-pause-state").textContent = N.paused ? "tasks paused" : "tasks active";
   $("n-pause").textContent = N.paused ? "Resume PMST tasks" : "Pause all PMST tasks";
   const link = (r, f) => `<a href="/api/news/file/${encodeURIComponent(r.run)}/${encodeURIComponent(f)}" target="_blank" rel="noopener">${esc(f.startsWith("preview_") ? "preview" : f)}</a>`;
-  $("n-runs").innerHTML = `<tr><th>Time</th><th>Kind</th><th>Mode</th><th>Target</th><th>Topics</th><th>Written</th><th>Posted</th><th>Refused</th><th>Decisions</th><th>Cost</th><th>Files</th></tr>` +
-    N.runs.map(r => `<tr><td>${local(r.time)}</td><td>${r.kind}</td><td>${esc(r.mode)}</td><td>${esc(r.target)}</td><td>${r.topics ?? ""}</td><td>${r.written ?? ""}</td>
+  $("n-runs").innerHTML = `<tr><th>Time</th><th>Kind</th><th>Mode</th><th>Target</th><th>Requested</th><th>Topics</th><th>Written</th><th>Posted</th><th>Refused</th><th>Decisions</th><th>Cost</th><th>Files</th></tr>` +
+    N.runs.map(r => `<tr><td>${local(r.time)}</td><td>${r.kind}</td><td>${esc(r.mode)}</td><td>${esc(r.target)}</td><td>${r.requested ? Object.entries(r.requested).map(([k, v]) => esc(k) + " x" + v).join("<br>") : ""}</td><td>${r.topics ?? ""}</td><td>${r.written ?? ""}</td>
       <td>${(r.posted || []).map(p => `${esc(p.status)} <span class="meta">${esc(p.id || "")}<br>${esc(p.slug || "")}</span>`).join("<br>")}</td>
       <td>${r.gate_refusals ?? ""}</td><td>${r.articles && r.kind === "review" ? r.articles.map(x => `${esc(x.outcome || x.decision)} <span class="meta">${esc(x.slug || x.id || "")}</span>`).join("<br>") : ""}</td>
       <td>${r.cost == null ? "" : "$" + Number(r.cost).toFixed(3)}</td><td>${r.files.map(f => link(r, f)).join(" ")}</td></tr>`).join("");
 }
-async function loadNews() { N = await api("/api/news/state"); renderNews(); if (N && Object.values(N.jobs).some(j => j.running)) setTimeout(loadNews, 4000); }
+// ---- My story
+const BN = { research: "Research online \u2014 needs 2 trusted sources", original: "My own information \u2014 written only from your notes; you are the source" };
+const bphotos = [];
+function bBasis() { $("b-basis-note").textContent = BN[val("b-basis")]; }
+document.querySelectorAll("input[name=b-basis]").forEach(i => i.onchange = bBasis); bBasis();
+$("b-details").oninput = () => $("b-count").textContent = $("b-details").value.length;
+function bPhotos() {
+  $("b-photos").innerHTML = bphotos.map((p, i) => `<div class="row" style="margin:6px 0"><img src="${p.url}" style="height:60px">
+    <input type="text" data-i="${i}" data-f="caption" maxlength="300" placeholder="Caption" value="${esc(p.caption)}">
+    <input type="text" data-i="${i}" data-f="credit" maxlength="200" placeholder="Photo: PMST US-Nepal" value="${esc(p.credit)}">
+    <label><input type="checkbox" data-i="${i}" data-f="rights" ${p.rights ? "checked" : ""}> I have the right to publish this photo</label>
+    <button data-rm="${i}">Remove</button></div>`).join("") +
+    (bphotos.length < 5 ? `<input type="file" id="b-file" accept="image/jpeg,image/png,image/webp">` : "");
+  $("b-photos").querySelectorAll("[data-f]").forEach(e => e.oninput = e.onchange = () => { bphotos[+e.dataset.i][e.dataset.f] = e.type === "checkbox" ? e.checked : e.value; });
+  $("b-photos").querySelectorAll("[data-rm]").forEach(e => e.onclick = () => { URL.revokeObjectURL(bphotos[+e.dataset.rm].url); bphotos.splice(+e.dataset.rm, 1); bPhotos(); });
+  const f = $("b-file"); if (f) f.onchange = () => { const x = f.files[0]; if (!x) return;
+    if (x.size > 10 * 1048576) { alert("That photo is larger than 10 MB."); f.value = ""; return; }
+    bphotos.push({ file: x, url: URL.createObjectURL(x), caption: "", credit: "", rights: false }); bPhotos(); };
+}
+bPhotos();
+const b64 = file => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(",")[1]); r.onerror = rej; r.readAsDataURL(file); });
+$("b-submit").onclick = async () => {
+  if (bphotos.some(p => !p.rights)) { alert("Tick \"I have the right to publish this photo\" for every photo, or remove it."); return; }
+  const mode = val("b-mode"), body = { category: val("b-cat"), basis: val("b-basis"), topic: $("b-topic").value, details: $("b-details").value,
+    links: $("b-links").value.split("\n").map(x => x.trim()).filter(Boolean), mode, run: true,
+    images: await Promise.all(bphotos.map(async p => ({ data: await b64(p.file), caption: p.caption, credit: p.credit, rights_confirmed: true }))) };
+  if (mode === "live") { if (!confirm("LIVE: write this story and publish it as a pending post on the production site. Continue?")) return; body.confirm = "LIVE"; }
+  const r = await api("/api/news/brief", body);
+  if (r.ok) { $("b-topic").value = ""; $("b-details").value = ""; $("b-links").value = ""; $("b-count").textContent = "0"; bphotos.length = 0; bPhotos();
+    if (r.run_error) alert("Story saved, but the run did not start: " + r.run_error); }
+  setTimeout(loadNews, 800); };
+function renderBriefs() {
+  const link = (b, f) => `<a href="/api/news/file/${encodeURIComponent(b.run)}/${encodeURIComponent(f)}" target="_blank" rel="noopener">${esc(f.startsWith("preview_") ? "preview" : f)}</a>`;
+  $("b-list").innerHTML = `<tr><th>Id</th><th>Topic</th><th>Basis</th><th>Category</th><th>Status</th><th>Photos</th><th>Run</th></tr>` +
+    (N.briefs || []).map(b => `<tr><td>${esc(b.id)}</td><td>${esc(b.topic)}</td><td>${esc(b.basis)}</td><td>${esc(b.category)}</td><td>${esc(b.status)}</td>
+      <td>${(b.images || []).map(f => `<img src="/api/news/brief-image/${encodeURIComponent(b.id)}/${encodeURIComponent(f)}" style="height:32px">`).join(" ")}</td>
+      <td>${b.run ? (b.files || []).map(f => link(b, f)).join(" ") + (b.files && b.files.length ? " " : "") + link(b, "summary.json") : ""}</td></tr>`).join("");
+}
+async function loadNews() { N = await api("/api/news/state"); renderNews(); renderBriefs(); if (N && Object.values(N.jobs).some(j => j.running)) setTimeout(loadNews, 4000); }
 $("n-run").onclick = async () => { const p = newsParams();
-  if (p.mode === "live") { if (!confirm(`LIVE: write and publish up to ${p.per_category} pending post(s) per category (${p.categories === "all" ? "all three" : p.categories.join(", ")}) to the production site. Continue?`)) return; p.confirm = "LIVE"; }
+  if (p.mode === "live") { if (!confirm(`LIVE: write and publish pending post(s): ${Object.entries(p.counts).map(([k, v]) => k + " x" + v).join(", ")} to the production site. Continue?`)) return; p.confirm = "LIVE"; }
   await api(`/api/news/run/${NJ.nd}`, p); setTimeout(loadNews, 800); };
 $("r-run").onclick = async () => { if (!confirm("Run review: fixes and publishes bot posts, publishes qualified user posts, flags the rest (user posts are never edited) on the production site. Continue?")) return;
   const p = { confirm: "REVIEW" };

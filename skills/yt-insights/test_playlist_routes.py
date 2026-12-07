@@ -233,7 +233,7 @@ class HttpTests(unittest.TestCase):
     def post(self, path, body, host=None, pmst=True):
         headers = {"Content-Type": "application/json", "Host": host or self.good_host}
         if pmst:
-            headers["X-PMST-Token"] = ins.TOKEN
+            headers["X-PMST-Token"] = ins.PAGE_TOKEN
             headers["Origin"] = f"http://127.0.0.1:{self.port}"
         c = HTTPConnection("127.0.0.1", self.port, timeout=5)
         c.request("POST", path, body=json.dumps(body), headers=headers)

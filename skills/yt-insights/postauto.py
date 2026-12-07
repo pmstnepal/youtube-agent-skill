@@ -3,7 +3,7 @@
 Everything that reaches a command line is an enum or an int validated here; no free text is ever passed on.
 Nothing in this module touches YouTube. insights.py wires in its own ps/register/load/save/log via configure().
 """
-import collections, datetime as dt, json, os, re, subprocess, threading
+import base64, collections, datetime as dt, json, os, re, shutil, subprocess, tempfile, threading, time
 
 CATEGORIES = ("entertainment", "nepal-news", "sports")          # site slugs, canonical order
 NEWS_MODES = ("dry", "live")
@@ -39,24 +39,37 @@ def load_registry(path, subst):
 
 # ---------------------------------------------------------------- argument building (enums + ints only)
 
-def _categories(value):
-    if value in (None, "", "all") or (isinstance(value, list) and "all" in value):
-        return list(CATEGORIES)
-    if isinstance(value, str):
-        value = [value]
-    if not isinstance(value, list) or not value or any(c not in CATEGORIES for c in value):
-        raise ValueError("categories must be all, or a subset of " + ", ".join(CATEGORIES))
-    return [c for c in CATEGORIES if c in value]
+TOTAL_MAX = 15
 
-def _per_category(value):
-    if isinstance(value, bool) or not isinstance(value, int):
-        if isinstance(value, str) and value.isdigit():
-            value = int(value)
-        else:
-            raise ValueError("per_category must be an integer")
-    if not PER_CATEGORY_MIN <= value <= PER_CATEGORY_MAX:
-        raise ValueError(f"per_category must be {PER_CATEGORY_MIN}..{PER_CATEGORY_MAX}")
-    return value
+def _count_int(v, cat):
+    if isinstance(v, str) and v.isdigit():
+        v = int(v)
+    if isinstance(v, bool) or not isinstance(v, int) or not PER_CATEGORY_MIN <= v <= PER_CATEGORY_MAX:
+        raise ValueError(f"{cat} count must be {PER_CATEGORY_MIN}..{PER_CATEGORY_MAX}")
+    return v
+
+def clean_counts(p):
+    """{category: n} in canonical order. Accepts old {categories, per_category} (migration). Empty -> ValueError."""
+    p = p or {}
+    c = p.get("counts")
+    if c is None and ("categories" in p or "per_category" in p):
+        cats = p.get("categories", "all")
+        if cats in (None, "", "all") or (isinstance(cats, list) and "all" in cats):
+            cats = list(CATEGORIES)
+        if isinstance(cats, str):
+            cats = [cats]
+        if not isinstance(cats, list) or any(x not in CATEGORIES for x in cats):
+            raise ValueError("unknown category")
+        n = p.get("per_category", 1)
+        c = {x: n for x in cats}
+    if not isinstance(c, dict) or not c:
+        raise ValueError("select at least one category")
+    if any(k not in CATEGORIES for k in c):
+        raise ValueError("categories must be a subset of " + ", ".join(CATEGORIES))
+    out = {k: _count_int(c[k], k) for k in CATEGORIES if k in c}
+    if sum(out.values()) > TOTAL_MAX:
+        raise ValueError(f"total posts must be at most {TOTAL_MAX}")
+    return out
 
 def clean_newsdesk(p, confirmed=False):
     """Validated params. Live needs confirm == 'LIVE' unless confirmed (an already-saved live schedule)."""
@@ -66,14 +79,13 @@ def clean_newsdesk(p, confirmed=False):
         raise ValueError("mode must be dry or live")
     if mode == "live" and not confirmed and p.get("confirm") != "LIVE":
         raise ValueError("live mode needs confirm: LIVE")
-    return {"categories": _categories(p.get("categories", "all")), "per_category": _per_category(p.get("per_category", 1)),
-            "mode": mode}
+    return {"counts": clean_counts(p), "mode": mode}
 
 def newsdesk_args(p, confirmed=False):
     c = clean_newsdesk(p, confirmed)
     mode = ["--dry-run"] if c["mode"] == "dry" else ["--set", "dry_run=false"]
     return ["--target", "prod", "--profile", "test", *mode,
-            "--categories", ",".join(c["categories"]), "--per-category", str(c["per_category"])]
+            "--counts", ",".join(f"{k}={v}" for k, v in c["counts"].items())]
 
 def clean_review(p, confirmed=False):
     """One flow, no modes. It can publish, so it needs confirm == 'REVIEW' unless confirmed (a saved schedule)."""
@@ -114,6 +126,208 @@ def start(registry, job, params):
     _hooks["log"](f"post automation: started {job} {' '.join(args)}")
     return 200, {"ok": True, "job": job, "args": args}
 
+# ---------------------------------------------------------------- "My story" briefs (owner-written article input)
+
+BRIEF_ID = re.compile(r"\d{8}T\d{6}Z")
+BRIEF_IMG = re.compile(r"img[1-5]\.(?:jpg|png|webp)")
+BASES = ("research", "original")
+MAX_IMAGES, MAX_IMAGE_BYTES, MAX_BODY_BYTES = 5, 10 * 1024 * 1024, 60 * 1024 * 1024
+TOPIC_MIN, TOPIC_MAX, DETAILS_MAX, LINKS_MAX, CAPTION_MAX, CREDIT_MAX = 5, 200, 8000, 10, 300, 200
+_BRIEF_KEYS = {"category", "basis", "topic", "details", "links", "images", "mode", "confirm", "run"}
+_IMG_KEYS = {"data", "caption", "credit", "rights_confirmed"}
+_URL = re.compile(r"https?://[^\s<>\"']{1,2000}")
+_brief_runs = {}              # brief id -> epoch seconds when its run was started here
+
+def briefs_dir(registry):
+    return os.path.join(registry["news-newsdesk"]["cwd"], "briefs")
+
+def new_brief_id(now=None):
+    return (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+
+def sniff_image(data):
+    """Extension from magic bytes only (never the client filename); None if not JPEG/PNG/WebP."""
+    if data[:3] == b"\xff\xd8\xff":
+        return "jpg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+def _text(body, key, lo, hi, required=True):
+    v = body.get(key, "" if not required else None)
+    if not isinstance(v, str):
+        raise ValueError(f"{key} must be text")
+    if "\x00" in v:
+        raise ValueError(f"{key} contains an invalid character")
+    v = v.strip()
+    if len(v) > hi or len(v) < lo:
+        raise ValueError(f"{key} must be {lo}..{hi} characters" if lo else f"{key} must be at most {hi} characters")
+    return v
+
+ORIGINAL_NOTES_MIN = 40
+
+def clean_brief(body):
+    """Strict validation. Returns (brief dict without id/created_at, [(ext, bytes)], run options). Raises ValueError."""
+    if not isinstance(body, dict):
+        raise ValueError("bad body")
+    extra = set(body) - _BRIEF_KEYS
+    if extra:
+        raise ValueError("unknown keys: " + ", ".join(sorted(map(str, extra))))
+    if body.get("category") not in CATEGORIES:
+        raise ValueError("category must be one of " + ", ".join(CATEGORIES))
+    if body.get("basis") not in BASES:
+        raise ValueError("basis must be research or original")
+    topic = _text(body, "topic", TOPIC_MIN, TOPIC_MAX)
+    details = _text(body, "details", 0, DETAILS_MAX, required=False)
+    if body["basis"] == "original" and len(details) < ORIGINAL_NOTES_MIN:   # same rule as pipeline/brief.py
+        raise ValueError(f"an original story needs notes of at least {ORIGINAL_NOTES_MIN} characters")
+    links = body.get("links", [])
+    if not isinstance(links, list) or len(links) > LINKS_MAX:
+        raise ValueError(f"links must be a list of at most {LINKS_MAX} URLs")
+    for u in links:
+        if not isinstance(u, str) or not _URL.fullmatch(u):
+            raise ValueError("every link must be an http or https URL")
+    imgs = body.get("images", [])
+    if not isinstance(imgs, list) or len(imgs) > MAX_IMAGES:
+        raise ValueError(f"at most {MAX_IMAGES} photos")
+    meta, blobs = [], []
+    for i, im in enumerate(imgs, 1):
+        if not isinstance(im, dict) or set(im) - _IMG_KEYS or "data" not in im:
+            raise ValueError(f"photo {i}: bad fields")
+        if im.get("rights_confirmed") is not True:
+            raise ValueError(f"photo {i}: confirm you have the right to publish it")
+        cap = _text(im, "caption", 0, CAPTION_MAX, required=False)
+        cred = _text(im, "credit", 0, CREDIT_MAX, required=False)
+        try:
+            raw = base64.b64decode(im["data"], validate=True) if isinstance(im["data"], str) else None
+        except ValueError:
+            raw = None
+        if not raw:
+            raise ValueError(f"photo {i}: bad image data")
+        if len(raw) > MAX_IMAGE_BYTES:
+            raise ValueError(f"photo {i}: larger than 10 MB")
+        ext = sniff_image(raw)
+        if not ext:
+            raise ValueError(f"photo {i}: only JPEG, PNG or WebP photos are accepted")
+        meta.append({"file": f"img{i}.{ext}", "caption": cap, "credit": cred, "rights_confirmed": True})
+        blobs.append(raw)
+    run = {"run": bool(body.get("run")), "mode": body.get("mode", "dry"), "confirm": body.get("confirm")}
+    if run["mode"] not in NEWS_MODES:
+        raise ValueError("mode must be dry or live")
+    if run["run"] and run["mode"] == "live" and run["confirm"] != "LIVE":
+        raise ValueError("live mode needs confirm: LIVE")
+    brief = {"category": body["category"], "basis": body["basis"], "topic": topic, "details": details,
+             "links": links, "language": "en", "images": meta}
+    return brief, blobs, run
+
+def save_brief(registry, body, now=None):
+    """Validate, then write briefs/<id>/ atomically (temp dir -> rename). Returns the brief dict (with id)."""
+    brief, blobs, run = clean_brief(body)
+    root = briefs_dir(registry)
+    os.makedirs(root, exist_ok=True)
+    for _ in range(3):
+        bid = new_brief_id(now)
+        final = os.path.join(root, bid)
+        if not os.path.exists(final):
+            break
+        if now is not None:
+            raise ValueError("brief id already exists")
+        time.sleep(1.05)
+    else:
+        raise ValueError("could not allocate a brief id")
+    tmp = tempfile.mkdtemp(prefix=".tmp_" + bid + "_", dir=root)   # unique per request: concurrent saves never share it
+    os.makedirs(os.path.join(tmp, "images"))
+    try:
+        for m, raw in zip(brief["images"], blobs):
+            with open(os.path.join(tmp, "images", m["file"]), "wb") as f:
+                f.write(raw)
+        out = {"id": bid, "created_at": (now or dt.datetime.now(dt.timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ"), **brief}
+        with open(os.path.join(tmp, "brief.json"), "w", encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False, indent=2)
+        os.rename(tmp, final)
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return out, run
+
+def brief_args(brief_id, p, confirmed=False):
+    if not BRIEF_ID.fullmatch(brief_id or ""):
+        raise ValueError("bad brief id")
+    mode = (p or {}).get("mode", "dry")
+    if mode not in NEWS_MODES:
+        raise ValueError("mode must be dry or live")
+    if mode == "live" and not confirmed and (p or {}).get("confirm") != "LIVE":
+        raise ValueError("live mode needs confirm: LIVE")
+    flag = ["--dry-run"] if mode == "dry" else ["--set", "dry_run=false"]
+    return ["--target", "prod", "--profile", "test", *flag, "--brief", brief_id]
+
+def start_brief(registry, brief_id, params):
+    """Run the newsdesk for one brief through the same lock as Create posts."""
+    job = "news-newsdesk"
+    try:
+        args = brief_args(brief_id, params)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    if not os.path.isfile(os.path.join(briefs_dir(registry), brief_id, "brief.json")):
+        return 404, {"error": "unknown brief"}
+    j = registry[job]
+    with _lock:
+        if is_running(job):
+            return 409, {"error": f"{job} is already running"}
+        _procs[job] = subprocess.Popen([os.path.join(j["cwd"], j["command"]), *args], cwd=j["cwd"], stdin=subprocess.DEVNULL,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        _brief_runs[brief_id] = time.time()
+    _hooks["log"](f"post automation: started {job} {' '.join(args)}")
+    return 200, {"ok": True, "job": job, "args": args}
+
+def _run_for_brief(runs, brief):
+    """Run folder for a brief: summary.json naming it, else the first run started after we launched it."""
+    started = _brief_runs.get(brief["id"])
+    cand = None
+    for r in sorted(runs, key=lambda r: r["time"]):
+        if r.get("kind") != "newsdesk":
+            continue
+        s = _json(os.path.join(r["_dir"], "summary.json")) or {}
+        if brief["id"] in (s.get("brief_id"), s.get("brief")):
+            return r["run"]
+        if cand is None and started and dt.datetime.fromisoformat(r["time"]).timestamp() >= started - 5:
+            cand = r["run"]
+    return cand
+
+def list_briefs(registry, runs_dir, limit=10):
+    root = briefs_dir(registry)
+    if not os.path.isdir(root):
+        return []
+    names = sorted((n for n in os.listdir(root) if BRIEF_ID.fullmatch(n)), reverse=True)[:limit]
+    runs = recent_runs(runs_dir, 50)
+    for r in runs:
+        r["_dir"] = os.path.join(runs_dir, r["run"])
+    rows = []
+    for n in names:
+        b = _json(os.path.join(root, n, "brief.json"))
+        if not isinstance(b, dict):
+            continue
+        run = _run_for_brief(runs, b)
+        r = next((x for x in runs if x["run"] == run), None)
+        status = "no run" if not run else ("dry run done" if r and r.get("mode") == "dry" else "published" if r and r.get("posted") else "run finished")
+        if not run and _brief_runs.get(n) and is_running("news-newsdesk"):
+            status = "running"
+        rows.append({"id": n, "topic": b.get("topic"), "basis": b.get("basis"), "category": b.get("category"),
+                     "status": status, "run": run, "files": r["files"] if r else [],
+                     "images": [i.get("file") for i in b.get("images", []) if BRIEF_IMG.fullmatch(str(i.get("file")))]})
+    return rows
+
+def safe_brief_image(registry, brief_id, name):
+    if not BRIEF_ID.fullmatch(brief_id or "") or not BRIEF_IMG.fullmatch(name or ""):
+        return None
+    root = os.path.realpath(briefs_dir(registry))
+    p = os.path.realpath(os.path.join(root, brief_id, "images", name))
+    if os.path.dirname(os.path.dirname(os.path.dirname(p))) != root or not os.path.isfile(p):
+        return None
+    return p
+
 # ---------------------------------------------------------------- schedules (Task Scheduler, current user, only when logged on)
 
 def trigger_ps(times=None, every_hours=None):
@@ -132,7 +346,7 @@ def _task_args(registry, job, saved):
     return '/c ""' + os.path.join(j["cwd"], j["command"]).replace("/", "\\") + '" ' + " ".join(flags) + '"'
 
 def save_schedule(registry, tasks, job, body):
-    """body: enabled, times | every_hours, params{categories, per_category, mode, confirm}. Returns the saved dict."""
+    """body: enabled, times | every_hours, params{counts, mode, confirm}. Returns the saved dict."""
     if job not in BUILDERS or job not in registry:
         raise ValueError("unknown job")
     raw = body.get("params") or {}
@@ -160,7 +374,7 @@ def saved_settings(job):
         if job == "news-review" and isinstance(s.get("params"), dict):
             s = {**s, "params": {k: v for k, v in s["params"].items() if k not in ("mode", "confirm")}}   # migrate: drop old advisory/enforce
         return s
-    default = {} if job == "news-review" else {"categories": list(CATEGORIES), "per_category": 1, "mode": "dry"}
+    default = {} if job == "news-review" else {"counts": {"entertainment": 1, "nepal-news": 1, "sports": 1}, "mode": "dry"}
     return {"enabled": False, "params": default, "times": ["07:30"], "every_hours": None}
 
 def pause_all(task_names, paused):
@@ -223,6 +437,16 @@ def _outcome(a, report_only=False):
     ok = any(isinstance(h, dict) and op in str(h.get("op", "")).upper() and h.get("http") == 200 for h in (a.get("actions") or a.get("http") or []))
     return o if ok else "failed"
 
+def _requested(s):
+    """Requested counts of a run: summary requested.counts, else legacy categories x per_category, else None."""
+    c = (s.get("requested") or {}).get("counts") if isinstance(s.get("requested"), dict) else None
+    if isinstance(c, dict):
+        return {k: c[k] for k in CATEGORIES if k in c}
+    cats, n = s.get("categories"), s.get("per_category")
+    if isinstance(cats, list) and isinstance(n, int) and not isinstance(n, bool):
+        return {k: n for k in CATEGORIES if k in cats}
+    return None
+
 def recent_runs(runs_dir, limit=10):
     if not os.path.isdir(runs_dir):
         return []
@@ -252,7 +476,7 @@ def recent_runs(runs_dir, limit=10):
             topics = s.get("topics_gathered")
             row.update({"kind": "newsdesk", "mode": "dry" if s.get("dry_run") else "live", "target": s.get("target"),
                         "cost": s.get("spent_usd"), "exit": s.get("exit_code"),
-                        "topics": _count(topics), "topic_titles": [i.get("topic") for i in s.get("images", []) if i.get("topic")],
+                        "requested": _requested(s), "topics": _count(topics), "topic_titles": [i.get("topic") for i in s.get("images", []) if i.get("topic")],
                         "written": _count(s.get("articles_written")),
                         "posted": [{"id": x.get("id"), "slug": x.get("slug"), "status": x.get("status")} for x in s.get("posted", [])],
                         "gate_refusals": _count(s.get("gate_refusals"))})
@@ -288,4 +512,4 @@ def state(registry, runs_dir, task_status):
     return {"jobs": {j: {"running": is_running(j), "saved": saved_settings(j), "task": task_status.get(j) if task_status else None,
                          "log": log_tail(runs_dir, j)} for j in NEWS_JOBS if j in registry},
             "runs": recent_runs(runs_dir), "paused": bool(cfg.get("paused_tasks")),
-            "categories": list(CATEGORIES), "per_category": [PER_CATEGORY_MIN, PER_CATEGORY_MAX]}
+            "briefs": list_briefs(registry, runs_dir), "categories": list(CATEGORIES), "per_category": [PER_CATEGORY_MIN, PER_CATEGORY_MAX]}

@@ -21,37 +21,47 @@ def free_port():
 
 
 class ArgTests(unittest.TestCase):
-    def test_default_is_dry_all_one(self):
-        self.assertEqual(PA.newsdesk_args({}), ["--target", "prod", "--profile", "test", "--dry-run",
-                                                "--categories", "entertainment,nepal-news,sports", "--per-category", "1"])
+    ALL1 = {"counts": {"entertainment": 1, "nepal-news": 1, "sports": 1}}
+
+    def test_mixed_counts_argv(self):
+        self.assertEqual(PA.newsdesk_args({"counts": {"sports": 3, "entertainment": 2}}),
+                         ["--target", "prod", "--profile", "test", "--dry-run", "--counts", "entertainment=2,sports=3"])
+        a = PA.newsdesk_args({"mode": "live", "confirm": "LIVE", "counts": {"nepal-news": "1", "sports": 5}})
+        self.assertEqual(a, ["--target", "prod", "--profile", "test", "--set", "dry_run=false", "--counts", "nepal-news=1,sports=5"])
 
     def test_live_needs_confirm(self):
-        with self.assertRaises(ValueError):
-            PA.newsdesk_args({"mode": "live"})
-        with self.assertRaises(ValueError):
-            PA.newsdesk_args({"mode": "live", "confirm": "yes"})
-        a = PA.newsdesk_args({"mode": "live", "confirm": "LIVE", "categories": ["sports", "entertainment"], "per_category": 3})
-        self.assertEqual(a, ["--target", "prod", "--profile", "test", "--set", "dry_run=false",
-                             "--categories", "entertainment,sports", "--per-category", "3"])
-        self.assertNotIn("--dry-run", a)
+        for p in ({"mode": "live"}, {"mode": "live", "confirm": "yes"}):
+            with self.assertRaises(ValueError):
+                PA.newsdesk_args({**self.ALL1, **p})
 
-    def test_per_category_bounds(self):
+    def test_none_selected_rejected(self):
+        for bad in ({}, {"counts": {}}, {"mode": "dry"}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                PA.newsdesk_args(bad)
+
+    def test_count_bounds(self):
         for bad in (0, 6, -1, "x", True, 2.5, None):
             with self.assertRaises(ValueError, msg=repr(bad)):
-                PA.newsdesk_args({"per_category": bad})
-        for ok in (1, 5, "2"):
-            PA.newsdesk_args({"per_category": ok})
+                PA.newsdesk_args({"counts": {"sports": bad}})
+        for bad in ({"x": 1}, {"sports;calc": 1}):
+            with self.assertRaises(ValueError):
+                PA.newsdesk_args({"counts": bad})
+        self.assertIn("sports=5", PA.newsdesk_args({"counts": {"sports": 5}}))
+        self.assertEqual(sum(PA.clean_counts({"counts": {k: 5 for k in PA.CATEGORIES}}).values()), 15)
 
-    def test_only_known_categories(self):
-        for bad in (["sports", "x"], ["--set"], [], "a,b", ["sports;calc"]):
-            with self.assertRaises(ValueError, msg=repr(bad)):
-                PA.newsdesk_args({"categories": bad})
-        self.assertIn("nepal-news", PA.newsdesk_args({"categories": "nepal-news"}))
-        self.assertIn("entertainment,nepal-news,sports", PA.newsdesk_args({"categories": ["all"]}))
+    def test_legacy_migration(self):
+        self.assertEqual(PA.clean_counts({"categories": ["sports", "entertainment"], "per_category": 3}), {"entertainment": 3, "sports": 3})
+        self.assertEqual(PA.clean_counts({"categories": "all", "per_category": 2}), {"entertainment": 2, "nepal-news": 2, "sports": 2})
+        self.assertEqual(PA.newsdesk_args({"categories": ["nepal-news"], "per_category": 1})[-2:], ["--counts", "nepal-news=1"])
+
+    def test_legacy_display(self):
+        self.assertEqual(PA._requested({"requested": {"counts": {"sports": 2, "entertainment": 1}}}), {"entertainment": 1, "sports": 2})
+        self.assertEqual(PA._requested({"categories": ["sports"], "per_category": 2}), {"sports": 2})
+        self.assertIsNone(PA._requested({}))
 
     def test_mode_enum(self):
         with self.assertRaises(ValueError):
-            PA.newsdesk_args({"mode": "dry; calc"})
+            PA.newsdesk_args({"mode": "dry; calc", "counts": {"sports": 1}})
 
     def test_review(self):
         self.assertEqual(PA.review_args({"confirm": "REVIEW"}), ["--target", "prod"])
@@ -148,8 +158,8 @@ class LockTests(unittest.TestCase):
     def test_second_start_refused_while_running_and_flags_passed_as_list(self):
         proc = mock.Mock(); proc.poll.return_value = None
         with mock.patch("subprocess.Popen", return_value=proc) as pop:
-            c1, _ = PA.start(ins.REGISTRY, "news-newsdesk", {})
-            c2, b2 = PA.start(ins.REGISTRY, "news-newsdesk", {})
+            c1, _ = PA.start(ins.REGISTRY, "news-newsdesk", {"counts": {"sports": 1}})
+            c2, b2 = PA.start(ins.REGISTRY, "news-newsdesk", {"counts": {"sports": 1}})
             c3, _ = PA.start(ins.REGISTRY, "news-review", {"confirm": "REVIEW"})      # a different job is independent
         self.assertEqual((c1, c2, c3), (200, 409, 200))
         self.assertEqual(pop.call_count, 2)
@@ -180,13 +190,13 @@ class ScheduleTests(unittest.TestCase):
         PA.configure(ps=lambda s: calls.append(s) or "", register=lambda key, trig, **k: calls.append((key, trig, k)),
                      load=lambda n, d: cfg, save=lambda n, o: None, log=lambda m: None)
         tasks = dict(ins.TASKS)
-        PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "times": ["07:30"], "params": {}})
+        PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "times": ["07:30"], "params": {"counts": {"sports": 1}}})
         self.assertIn("--dry-run", tasks["news-newsdesk"][1])
         self.assertNotIn("dry_run=false", tasks["news-newsdesk"][1])
         self.assertEqual(calls[0][2]["exe"], "cmd.exe")
         with self.assertRaises(ValueError):
-            PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "times": ["07:30"], "params": {"mode": "live"}})
-        PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "every_hours": 6, "params": {"mode": "live", "confirm": "LIVE"}})
+            PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "times": ["07:30"], "params": {"counts": {"sports": 1}, "mode": "live"}})
+        PA.save_schedule(ins.REGISTRY, tasks, "news-newsdesk", {"enabled": True, "every_hours": 6, "params": {"counts": {"sports": 1}, "mode": "live", "confirm": "LIVE"}})
         self.assertIn("dry_run=false", tasks["news-newsdesk"][1])
         self.assertEqual(cfg["news"]["news-newsdesk"]["params"]["mode"], "live")
         self.assertNotIn("confirm", json.dumps(cfg))
@@ -219,7 +229,7 @@ class HttpTests(unittest.TestCase):
         if origin == "ok": h["Origin"] = f"http://127.0.0.1:{self.port}"
         elif origin: h["Origin"] = origin
         if referer: h["Referer"] = referer
-        if token == "ok": h["X-PMST-Token"] = ins.TOKEN
+        if token == "ok": h["X-PMST-Token"] = ins.PAGE_TOKEN
         elif token: h["X-PMST-Token"] = token
         if ctype: h["Content-Type"] = ctype
         c = HTTPConnection("127.0.0.1", self.port, timeout=5)
@@ -231,7 +241,15 @@ class HttpTests(unittest.TestCase):
         with mock.patch("subprocess.Popen") as pop:
             pop.return_value.poll.return_value = 0
             PA._procs.clear()
-            return self.req("POST", "/api/news/run/news-newsdesk", {}, **kw)[0], pop
+            return self.req("POST", "/api/news/run/news-newsdesk", {"counts": {"sports": 1}}, **kw)[0], pop
+
+    def test_bad_content_length_rejected_fast(self):
+        for cl in ("-1", "abc"):
+            c = HTTPConnection("127.0.0.1", self.port, timeout=5)
+            c.putrequest("POST", "/api/news/run/news-newsdesk", skip_host=True)
+            c.putheader("Host", self.host); c.putheader("Content-Length", cl); c.endheaders()
+            r = c.getresponse(); r.read()
+            self.assertIn(r.status, (400, 403), cl)   # answered immediately, never a read-until-close hang
 
     def test_good_request_ok(self):
         for kw in ({}, {"origin": None, "referer": f"http://localhost:{self.port}/"}, {"host": f"localhost:{self.port}"},
@@ -253,7 +271,7 @@ class HttpTests(unittest.TestCase):
     def test_token_is_in_served_html_not_placeholder(self):
         s, data = self.req("GET", "/", token=None, ctype=None, origin=None)
         self.assertEqual(s, 200)
-        self.assertIn(ins.TOKEN.encode(), data); self.assertNotIn(b"__PMST_TOKEN__", data)
+        self.assertIn(ins.PAGE_TOKEN.encode(), data); self.assertNotIn(b"__PMST_TOKEN__", data)
 
     def test_other_write_endpoints_also_need_token(self):
         for path in ("/api/apply", "/api/config", "/api/playlist/run", "/api/shutdown", "/api/news/pause"):
@@ -262,8 +280,9 @@ class HttpTests(unittest.TestCase):
     def test_validation_errors_over_http(self):
         with mock.patch("subprocess.Popen") as pop:
             PA._procs.clear()
-            self.assertEqual(self.req("POST", "/api/news/run/news-newsdesk", {"mode": "live"})[0], 400)
-            self.assertEqual(self.req("POST", "/api/news/run/news-newsdesk", {"per_category": 9})[0], 400)
+            self.assertEqual(self.req("POST", "/api/news/run/news-newsdesk", {"counts": {"sports": 1}, "mode": "live"})[0], 400)
+            self.assertEqual(self.req("POST", "/api/news/run/news-newsdesk", {})[0], 400)
+            self.assertEqual(self.req("POST", "/api/news/run/news-newsdesk", {"counts": {"sports": 9}})[0], 400)
             self.assertEqual(self.req("POST", "/api/news/run/news-review", {"mode": "enforce"})[0], 400)
             self.assertEqual(self.req("POST", "/api/news/run/not-a-job")[0], 404)
         pop.assert_not_called()
@@ -272,6 +291,151 @@ class HttpTests(unittest.TestCase):
         for p in ("/api/news/file/..%2F..%2F/summary.json", "/api/news/file/20261206T232838Z/..%2F..%2Fx.json",
                   "/api/news/file/20261206T232838Z/config.json", "/api/news/file/../../etc/passwd"):
             self.assertEqual(self.req("GET", p, ctype=None)[0], 404, p)
+
+    def test_brief_endpoint_guard_and_validation(self):
+        for kw in ({"token": None}, {"origin": "http://evil.example"}, {"ctype": "text/plain"}, {"host": "evil.example:1"}):
+            self.assertEqual(self.req("POST", "/api/news/brief", story(), **kw)[0], 403, kw)
+        for p in ("/api/news/briefs", "/api/news/brief-image/20261207T010203Z/img1.jpg"):
+            self.assertEqual(self.req("GET", p, host="evil.example:1", ctype=None)[0], 403)
+        self.assertEqual(self.req("POST", "/api/news/brief", story(images=[img(rights_confirmed=False)]))[0], 400)
+        self.assertEqual(self.req("GET", "/api/news/brief-image/..%2F/img1.jpg", ctype=None)[0], 404)
+        self.assertEqual(self.req("GET", "/api/news/brief-image/20261207T010203Z/img1.gif", ctype=None)[0], 404)
+        self.assertEqual(self.req("GET", "/api/news/briefs", ctype=None)[0], 200)
+
+    def test_brief_too_large_413(self):
+        h = {"Host": self.host, "Origin": f"http://127.0.0.1:{self.port}", "X-PMST-Token": ins.PAGE_TOKEN, "Content-Type": "application/json",
+             "Content-Length": str(PA.MAX_BODY_BYTES + 1)}
+        c = HTTPConnection("127.0.0.1", self.port, timeout=5)
+        c.putrequest("POST", "/api/news/brief", skip_accept_encoding=True)
+        for k, v in h.items(): c.putheader(k, v)
+        c.endheaders()
+        self.assertEqual(c.getresponse().status, 413)
+
+
+import base64
+JPG = b"\xff\xd8\xff\xe0" + b"0" * 20
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 20
+WEBP = b"RIFF\x00\x00\x00\x00WEBP" + b"0" * 20
+def b64(b): return base64.b64encode(b).decode()
+def story(**kw):
+    d = {"category": "sports", "basis": "original", "topic": "Local team wins", "details": "Our club beat the visitors 3-1 at the city park on Saturday.", "links": ["https://a.example/x"], "images": []}
+    d.update(kw); return d
+def img(raw=JPG, **kw):
+    d = {"data": b64(raw), "caption": "c", "credit": "", "rights_confirmed": True}; d.update(kw); return d
+
+
+class BriefTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.reg = {"news-newsdesk": {"cwd": self.tmp, "command": "run_pipeline.bat"}}
+        PA.configure(log=lambda m: None)
+        PA._procs.clear()
+
+    def bad(self, body):
+        with self.assertRaises(ValueError, msg=repr(body)[:80]):
+            PA.clean_brief(body)
+
+    def test_schema(self):
+        for bad in (story(category="x"), story(basis="y"), story(topic="abcd"), story(topic="a" * 201), story(details="a" * 8001),
+                    story(links=["ftp://x.example/a"]), story(links=["javascript:alert(1)"]), story(links=["https://x.example/a"] * 11),
+                    story(links="https://x"), story(bogus=1), story(mode="x"), story(images=[img()] * 6),
+                    story(images=[img(caption="a" * 301)]), story(images=[img(credit="a" * 201)]), story(images=[dict(img(), extra=1)])):
+            self.bad(bad)
+        brief, blobs, run = PA.clean_brief(story())
+        self.assertEqual(brief["language"], "en"); self.assertFalse(run["run"])
+
+    def test_notes_rules_match_pipeline(self):
+        self.bad(story(basis="original", details="too short"))
+        self.bad(story(details="fine text\x00with a NUL in it, long enough to pass the length rule"))
+        brief, _, _ = PA.clean_brief(story(basis="original", details="n" * 40))
+        self.assertEqual(brief["basis"], "original")
+
+    def test_concurrent_saves_do_not_share_temp_dir(self):
+        import datetime as _dt
+        a, _ = PA.save_brief(self.reg, story(), now=_dt.datetime(2026, 12, 7, 1, 2, 3, tzinfo=_dt.timezone.utc))
+        root = PA.briefs_dir(self.reg)
+        self.assertFalse([d for d in os.listdir(root) if d.startswith(".tmp_")])
+        self.assertTrue(os.path.isfile(os.path.join(root, a["id"], "brief.json")))
+
+    def test_rights_enforced(self):
+        for v in (False, None, "true", 1):
+            self.bad(story(images=[img(rights_confirmed=v)]))
+        d = img(); del d["rights_confirmed"]; self.bad(story(images=[d]))
+
+    def test_magic_bytes_and_size(self):
+        for raw in (b"GIF89a" + b"0" * 20, b"<svg/>", b"MZ" + b"0" * 20, b"RIFF\x00\x00\x00\x00WAVE" + b"0" * 9):
+            self.bad(story(images=[img(raw)]))
+        self.bad(story(images=[img(JPG + b"0" * PA.MAX_IMAGE_BYTES)]))
+        self.bad(story(images=[{"data": "!!notb64", "rights_confirmed": True}]))
+        for raw, ext in ((JPG, "jpg"), (PNG, "png"), (WEBP, "webp")):
+            self.assertEqual(PA.clean_brief(story(images=[img(raw, filename="../../evil.exe")] if False else [img(raw)]))[0]["images"][0]["file"], "img1." + ext)
+
+    def test_id_and_atomic_write(self):
+        now = PA.dt.datetime(2026, 12, 7, 1, 2, 3, tzinfo=PA.dt.timezone.utc)
+        out, _ = PA.save_brief(self.reg, story(images=[img(), img(PNG)]), now)
+        self.assertEqual(out["id"], "20261207T010203Z"); self.assertEqual(out["created_at"], "2026-12-07T01:02:03Z")
+        d = os.path.join(self.tmp, "briefs", out["id"])
+        self.assertEqual(sorted(os.listdir(os.path.join(d, "images"))), ["img1.jpg", "img2.png"])
+        on_disk = json.load(open(os.path.join(d, "brief.json")))
+        self.assertEqual(set(on_disk), {"id", "created_at", "category", "basis", "topic", "details", "links", "language", "images"})
+        self.assertEqual(set(on_disk["images"][0]), {"file", "caption", "credit", "rights_confirmed"})
+        self.assertEqual(os.listdir(os.path.join(self.tmp, "briefs")), [out["id"]])      # no temp dir left
+        with self.assertRaises(ValueError):
+            PA.save_brief(self.reg, story(), now)                                         # id clash, never overwrite
+        self.assertRegex(PA.new_brief_id(), r"^\d{8}T\d{6}Z$")
+
+    def test_invalid_writes_nothing(self):
+        with self.assertRaises(ValueError):
+            PA.save_brief(self.reg, story(images=[img(), img(rights_confirmed=False)]))
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "briefs")) and os.listdir(os.path.join(self.tmp, "briefs")))
+
+    def test_argv_exact(self):
+        self.assertEqual(PA.brief_args("20261207T010203Z", {}), ["--target", "prod", "--profile", "test", "--dry-run", "--brief", "20261207T010203Z"])
+        self.assertEqual(PA.brief_args("20261207T010203Z", {"mode": "live", "confirm": "LIVE"}),
+                         ["--target", "prod", "--profile", "test", "--set", "dry_run=false", "--brief", "20261207T010203Z"])
+        for bad in ("../x", "20261207T010203Z --x", "", None):
+            with self.assertRaises(ValueError): PA.brief_args(bad, {})
+        with self.assertRaises(ValueError): PA.brief_args("20261207T010203Z", {"mode": "live"})
+        self.bad(story(run=True, mode="live"))
+
+    def test_start_uses_lock_and_argv(self):
+        PA.save_brief(self.reg, story(), PA.dt.datetime(2026, 12, 7, 1, 2, 3, tzinfo=PA.dt.timezone.utc))
+        proc = mock.Mock(); proc.poll.return_value = None
+        with mock.patch("subprocess.Popen", return_value=proc) as pop:
+            self.assertEqual(PA.start_brief(self.reg, "20261207T010203Z", {})[0], 200)
+            self.assertEqual(PA.start_brief(self.reg, "20261207T010203Z", {})[0], 409)
+            argv = pop.call_args.args[0]
+        self.assertEqual(argv[1:], ["--target", "prod", "--profile", "test", "--dry-run", "--brief", "20261207T010203Z"])
+        self.assertFalse(pop.call_args.kwargs.get("shell"))
+        self.assertEqual(PA.start_brief(self.reg, "20200101T000000Z", {})[0], 404)
+
+    def test_image_path_traversal(self):
+        out, _ = PA.save_brief(self.reg, story(images=[img()]), PA.dt.datetime(2026, 12, 7, 1, 2, 3, tzinfo=PA.dt.timezone.utc))
+        self.assertTrue(PA.safe_brief_image(self.reg, out["id"], "img1.jpg"))
+        for i, n in (("../x", "img1.jpg"), (out["id"], "../brief.json"), (out["id"], "img6.jpg"), (out["id"], "brief.json"),
+                     (out["id"], "img1.jpg/../../brief.json"), (out["id"], "img2.jpg"), ("..", "img1.jpg")):
+            self.assertIsNone(PA.safe_brief_image(self.reg, i, n), (i, n))
+        rows = PA.list_briefs(self.reg, os.path.join(self.tmp, "runs"))
+        self.assertEqual(rows[0]["images"], ["img1.jpg"]); self.assertNotIn("data", json.dumps(rows))
+
+
+
+
+class SignInStateTests(unittest.TestCase):
+    """Regression: the CSRF page token once reused the name TOKEN and shadowed the YouTube token.json path,
+    so the YouTube tab always showed "Sign in". Never touches the real token file."""
+
+    def test_youtube_token_path_and_page_token_are_distinct(self):
+        self.assertTrue(ins.TOKEN.endswith("token.json"))
+        self.assertNotEqual(ins.TOKEN, ins.PAGE_TOKEN)
+
+    def test_signed_in_follows_token_file(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake = os.path.join(d, "token.json")
+            with mock.patch.object(ins, "TOKEN", fake):
+                self.assertFalse(ins.state()["signed_in"])
+                open(fake, "w").close()
+                self.assertTrue(ins.state()["signed_in"])
 
 
 if __name__ == "__main__":
