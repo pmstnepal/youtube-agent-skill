@@ -36,6 +36,24 @@ $PY insights.py install-tasks   # (re)register the Windows tasks
 $PY insights.py auth            # one-time browser sign-in (token: ~/.claude/youtube/insights/token.json)
 ```
 
+## Post Automation tab (news bots, local only)
+
+Open the dashboard with `dashboard.cmd` (or the "PMST Insights" icon), then the **Post Automation** tab. It starts and
+schedules the news bots in `D:/pmst-services/postautomation`; no GitHub or AWS runner is involved. The job list is
+`automations.json` (YouTube jobs unchanged, plus `news-newsdesk` = task "PMST News Newsdesk" and `news-review` = "PMST News Review"); the code is `postauto.py`.
+
+- Create posts: category (Entertainment / News / Sports / All), 1-5 posts per category, mode Dry run (default) or Live (pending posts).
+  Sends `run_pipeline.bat --target prod --profile test [--dry-run | --set dry_run=false] --categories <csv> --per-category <n>`.
+- Review: Advisory (default) or Enforce. Sends `run_review.bat --target prod --advisory|--enforce`.
+- Schedules: enable/disable, daily times or every N hours, saved parameters used by the scheduled run (default dry run / advisory), runs as the current user only when logged on. "Pause all PMST tasks" disables every task and remembers which, resume re-enables those.
+- Status: running/idle, last 10 runs (from `postautomation/runs`, read-only), links to preview HTML / report.md, live log tail (200 lines).
+
+Safety rules: Dry run and Advisory are the defaults. Live and Enforce need a confirm dialog and a server-side `confirm` field
+(`LIVE` / `ENFORCE`); saving a live or enforce schedule needs the same. Arguments are an argv list built only from validated enums and ints (no shell, no free text).
+A job cannot be started while the same job runs. The server binds 127.0.0.1 only and rejects (403) any Host other than
+127.0.0.1/localhost:8765, and any non-GET without an exact local Origin (or Referer), the per-process `X-PMST-Token` (injected into the served page) and `Content-Type: application/json`.
+Tests: `python -W ignore -m unittest test_post_automation test_playlist_routes` (offline, nothing is launched).
+
 ## Scheduled jobs (Windows Task Scheduler, PC local time)
 
 | Task | When | Does |

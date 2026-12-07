@@ -24,7 +24,7 @@ updated by the scores of the Shorts published in it. The planner keeps the order
 (the rotation rules are already in it), and moves them onto the best slots, one per day, only when the gain
 beats a threshold - with a share of moves spent exploring slots that have little evidence (Thompson sampling).
 """
-import datetime as dt, json, math, os, random, re, statistics, sys, threading, traceback
+import datetime as dt, hmac, json, math, os, random, re, secrets, statistics, sys, threading, traceback
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -624,12 +624,16 @@ def report():
 PY = f"{AUTOMATION}/venv/Scripts/python.exe"
 PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"     # no console window: scheduled jobs and the dashboard
 ME = os.path.join(HERE, "insights.py")
-# name: (task name, command line, working dir) - triggers are set in install_tasks / set_playlist_schedule
-TASKS = {
-    "daily": ("PMST insights daily", f'"{ME}" daily', HERE),
-    "weekly": ("PMST insights weekly", f'"{ME}" report', HERE),
-    "playlist": ("PMST playlist automation", "main.py", AUTOMATION),
-}
+# name: (task name, command line, working dir) - triggers are set in install_tasks / set_playlist_schedule.
+# The jobs come from automations.json (YouTube jobs unchanged, plus the post-automation news jobs).
+sys.path.insert(0, HERE)
+import postauto
+REGISTRY = postauto.load_registry(os.path.join(HERE, "automations.json"), {"HERE": HERE, "ME": ME, "AUTOMATION": AUTOMATION})
+TASKS = {k: (j["task"], j["args"], j["cwd"]) for k, j in REGISTRY.items() if j["kind"] == "youtube"}
+for _k, _j in REGISTRY.items():          # news tasks: the real command line is built at save time from validated params
+    if _j["kind"] == "news":
+        TASKS[_k] = (_j["task"], "", _j["cwd"])
+NEWS_RUNS = os.path.join(REGISTRY["news-newsdesk"]["cwd"], "runs")
 
 def ps(script):
     import subprocess
@@ -645,6 +649,9 @@ def register(key, trigger_ps, exe=PYW, limit="(New-TimeSpan -Hours 1)"):
 $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit {limit} -MultipleInstances IgnoreNew `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 Register-ScheduledTask -TaskName '{name}' -Action $a -Trigger {trigger_ps} -Settings $s -Force | Out-Null""")
+
+postauto.configure(ps=lambda s: ps(s), register=lambda *a, **k: register(*a, **k), load=lambda *a: load(*a),
+                   save=lambda *a: save(*a), log=lambda m: log(m))
 
 def install_tasks():
     """The insights jobs, run without a window (pythonw). Times are this PC's local time."""
@@ -753,14 +760,37 @@ def set_playlist_schedule(enabled, freq="weekly", at="01:15", days=("Wednesday",
     save("config.json", cfg)
     log(f"playlist automation: auto-run {'on, ' + freq + ' at ' + at + (' ' + '/'.join(days) if freq == 'weekly' else '') if enabled else 'off'}")
 
-def run_playlist():
-    """The playlist rebuild (automation/main.py), started by hand from the dashboard."""
+def _run_main(args, timeout, label):
+    """Run automation/main.py with an argv list (no shell). Returns stdout; raises RuntimeError with the
+    reason when it exits non-zero. Every caller passes a flag set that never opens a browser login."""
     import subprocess
-    r = subprocess.run([PY, "main.py"], cwd=AUTOMATION, capture_output=True, text=True, encoding="utf-8",
-                       errors="replace", timeout=1800, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
-    log(f"playlist automation: manual run exit {r.returncode}")
+    r = subprocess.run([PY, "main.py", *args], cwd=AUTOMATION, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=timeout, env=dict(os.environ, PYTHONIOENCODING="utf-8"))
+    log(f"playlist automation: {label} exit {r.returncode}")
     if r.returncode:
-        raise RuntimeError((r.stderr or r.stdout).strip()[-300:])
+        # main.py logs "... - ERROR - <reason>" to stderr and a "[ERROR] ..." line to stdout; show the reason, not the raw log tail.
+        errs = [l for l in (r.stderr or "").splitlines() if " - ERROR - " in l]
+        outs = [l for l in (r.stdout or "").splitlines() if l.startswith("[ERROR]")]
+        if errs:
+            reason = errs[-1].split(" - ERROR - ", 1)[1]
+        elif outs:
+            reason = outs[-1][len("[ERROR] "):]
+        else:
+            reason = "no error line; see the automation log"
+        raise RuntimeError(f"main.py exited {r.returncode}: {reason}"[:300])
+    return r.stdout or ""
+
+def run_playlist():
+    """Sync both playlists (writes). Non-interactive: an expired token fails with a readable message."""
+    _run_main(["--no-interactive"], 1800, "sync run")
+
+def playlist_dry_run():
+    """Read-only: search and filter, report what a sync would change. Never writes a playlist."""
+    _run_main(["--dry-run"], 900, "dry run")
+
+def playlist_audit():
+    """Read-only: filter and dedupe the items currently in both playlists. No search, never writes a playlist."""
+    _run_main(["--audit"], 900, "audit")
 
 def playlist_state():
     try:
@@ -773,11 +803,78 @@ def playlist_state():
     except OSError:
         tail = []
     return {"last": last, "log": [l.rstrip() for l in tail],
-            "settings": config().get("playlist", {"enabled": False, "freq": "weekly", "at": "01:15", "days": ["Wednesday", "Saturday"]})}
+            "settings": config().get("playlist", {"enabled": False, "freq": "weekly", "at": "01:15", "days": ["Wednesday", "Saturday"]}),
+            "filter": playlist_report()}
+
+PLAYLIST_KINDS = ("video", "channel", "keyword")
+PLAYLIST_SCOPES = ("all", "music", "movies")
+PLAYLIST_RULE_ACTIONS = ("ignore", "unignore", "allow", "unallow")
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+
+def playlist_report():
+    """Read-only view of last_filter_report.json and filter_rules.json. Reads the files directly; no subprocess."""
+    out = {"report": None, "rules": None, "errors": []}
+    for key, name in (("report", "last_filter_report.json"), ("rules", "filter_rules.json")):
+        try:
+            with open(f"{AUTOMATION}/{name}", encoding="utf-8") as f:
+                out[key] = json.load(f)
+        except FileNotFoundError:
+            out["errors"].append(f"{name} not found" + (" (run Audit or Dry run first)" if key == "report" else ""))
+        except (OSError, ValueError) as e:
+            out["errors"].append(f"{name} unreadable: {e}")
+    return out
+
+def playlist_rule_flags(action, body):
+    """Validate an ignore / unignore / allow / unallow request. Returns the main.py flags (argv items, no shell).
+    Raises ValueError with the reason. Video ids are 11 characters; values and reasons are one line, at most 200."""
+    def text(field):
+        s = str(body.get(field) or "").strip()
+        if not s or len(s) > 200 or "\n" in s or "\r" in s:
+            raise ValueError(f"{field} is required (one line, at most 200 characters)")
+        return s
+    value = text("value")
+    if action == "unignore":
+        return [f"--unignore={value}"]
+    if action == "unallow":
+        if not _VIDEO_ID.fullmatch(value):
+            raise ValueError("a video id is 11 characters: letters, digits, - or _")
+        return [f"--unallow={value}"]
+    reason = text("reason")
+    if action == "allow":
+        if not _VIDEO_ID.fullmatch(value):
+            raise ValueError("only a video id can be approved (11 characters); channels and keywords cannot")
+        return [f"--allow={value}", f"--reason={reason}"]
+    kind = body.get("type")
+    scope = body.get("scope") or "all"
+    if kind not in PLAYLIST_KINDS:
+        raise ValueError(f"type must be one of {PLAYLIST_KINDS}")
+    if scope not in PLAYLIST_SCOPES:
+        raise ValueError(f"scope must be one of {PLAYLIST_SCOPES}")
+    if kind == "video" and not _VIDEO_ID.fullmatch(value):
+        raise ValueError("a video id is 11 characters: letters, digits, - or _")
+    return [f"--ignore={value}", f"--type={kind}", f"--scope={scope}", f"--reason={reason}"]
+
+def playlist_rule_run(action, body):
+    """ignore / unignore / allow / unallow: a short synchronous main.py call that writes only filter_rules.json.
+    Refused while a playlist job runs. Returns (http status, json body)."""
+    if not isinstance(body, dict):
+        return 400, {"error": "expected a JSON object"}
+    if JOBS["running"]:
+        return 409, {"error": f"a playlist job is running ({JOBS['running']}); try again when it finishes"}
+    try:
+        flags = playlist_rule_flags(action, body)
+    except ValueError as e:
+        return 400, {"error": str(e)}
+    try:
+        message = _run_main(flags, 120, f"rules {action}")
+    except RuntimeError as e:
+        return 400, {"error": str(e)}
+    return 200, {"ok": True, "message": message.strip()[:500]}
 
 # ---------------------------------------------------------------- dashboard server
 
 JOBS = {"running": None, "last": None}
+TOKEN = secrets.token_urlsafe(32)        # per process; injected into the served HTML, required on every non-GET (X-PMST-Token)
 
 def run_job(name, fn):
     if JOBS["running"]:
@@ -816,10 +913,16 @@ def state():
         "tasks": task_info(), "playlist": playlist_state(),
     }
 
+def news_state():
+    tasks = task_info()
+    status = {k: (tasks.get(k) if isinstance(tasks, dict) else None) for k in postauto.NEWS_JOBS}
+    return postauto.state(REGISTRY, NEWS_RUNS, status)
+
 def serve(port=PORT):
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     seen = {"t": time.time()}
+    allowed_hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class H(BaseHTTPRequestHandler):
         def log_message(self, *a):
@@ -830,11 +933,55 @@ def serve(port=PORT):
             self.send_response(code); self.send_header("Content-Type", ctype + "; charset=utf-8")
             self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data)
 
+        def _guard(self):
+            """Host check, run first by every method (anti DNS-rebinding). Sends 403 and returns False if it fails."""
+            if self.headers.get("Host") not in allowed_hosts:
+                self.send(403, {"error": "forbidden host"})
+                return False
+            return True
+
+        def do_OPTIONS(self):
+            if not self._guard():
+                return
+            self.send(404, {"error": "not found"})
+
+        def _guard_write(self):
+            """Every non-GET: exact Origin (or Referer), the per-process token, JSON content type. 403 otherwise."""
+            origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+            origin, referer = self.headers.get("Origin"), self.headers.get("Referer")
+            if origin is not None:
+                ok = origin in origins
+            else:
+                ok = referer is not None and any(referer == o or referer.startswith(o + "/") for o in origins)
+            if not ok:
+                self.send(403, {"error": "forbidden origin"}); return False
+            if not hmac.compare_digest((self.headers.get("X-PMST-Token") or "").encode(), TOKEN.encode()):
+                self.send(403, {"error": "forbidden token"}); return False
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                self.send(403, {"error": "forbidden content type"}); return False
+            return True
+
         def do_GET(self):
+            if not self._guard():
+                return
             if self.path == "/api/ping":
                 return self.send(200, {"ok": True})
             if self.path in ("/", "/index.html"):
-                return self.send(200, open(os.path.join(HERE, "dashboard.html"), "rb").read(), "text/html")
+                html = open(os.path.join(HERE, "dashboard.html"), "rb").read().replace(b"__PMST_TOKEN__", TOKEN.encode())
+                return self.send(200, html, "text/html")
+            if self.path == "/api/news/state":
+                return self.send(200, news_state())
+            m = re.fullmatch(r"/api/news/file/([^/?]+)/([^/?]+)", self.path)
+            if m:
+                p = postauto.safe_run_file(NEWS_RUNS, m.group(1), m.group(2))
+                if not p:
+                    return self.send(404, {"error": "not found"})
+                data = open(p, "rb").read()
+                if p.endswith(".html"):          # article previews: no scripts, no outside requests except images
+                    self.send_response(200); self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; img-src https: data:; style-src 'unsafe-inline'")
+                    self.send_header("Cache-Control", "no-store"); self.end_headers(); self.wfile.write(data); return
+                return self.send(200, data, "application/json" if p.endswith(".json") else "text/plain")
             if self.path == "/api/state":
                 return self.send(200, state())
             m = re.fullmatch(r"/api/report/(\d{4}-W\d{2})", self.path)
@@ -842,11 +989,37 @@ def serve(port=PORT):
                 return self.send(200, load(f"reports/{m.group(1)}.json", {}))
             self.send(404, {"error": "not found"})
 
+        def news_post(self, what, job, body):
+            if what == "run":
+                code, res = postauto.start(REGISTRY, job, body)
+                return self.send(code, res)
+            try:
+                saved = postauto.save_schedule(REGISTRY, TASKS, job, body)
+            except Exception as e:
+                return self.send(400, {"error": str(e)})
+            self.send(200, {"ok": True, "saved": saved})
+
         def do_POST(self):
-            if self.headers.get("X-PMST") != "1":       # a custom header forces a CORS preflight: other sites can't post here
-                return self.send(403, {"error": "forbidden"})
+            if not self._guard():
+                return
+            if not self._guard_write():
+                return
             n = int(self.headers.get("Content-Length") or 0)
-            body = json.loads(self.rfile.read(n) or b"{}")
+            try:
+                body = json.loads(self.rfile.read(n) or b"{}")
+            except ValueError:
+                return self.send(400, {"error": "bad json"})
+            if not isinstance(body, dict):
+                return self.send(400, {"error": "bad json"})
+            m = re.fullmatch(r"/api/news/(run|schedule)/(news-newsdesk|news-review)", self.path)
+            if m:
+                return self.news_post(m.group(1), m.group(2), body)
+            if self.path == "/api/news/pause":
+                try:
+                    postauto.pause_all([t[0] for t in TASKS.values()], bool(body.get("paused")))
+                except Exception as e:
+                    return self.send(400, {"error": str(e)})
+                return self.send(200, {"ok": True})
             if self.path == "/api/shutdown":
                 self.send(200, {"ok": True})
                 threading.Thread(target=srv.shutdown, daemon=True).start()
@@ -909,9 +1082,14 @@ def serve(port=PORT):
                 except Exception as e:
                     return self.send(400, {"error": str(e)})
                 return self.send(200, {"ok": True})
+            if self.path.startswith("/api/playlist/") and self.path.rsplit("/", 1)[1] in PLAYLIST_RULE_ACTIONS:
+                code, res = playlist_rule_run(self.path.rsplit("/", 1)[1], body)
+                return self.send(code, res)
             jobs = {"/api/collect": ("collect", collect), "/api/plan": ("plan", lambda: plan("dashboard")),
                     "/api/apply": ("apply", apply), "/api/report": ("report", report), "/api/auth": ("auth", auth),
-                    "/api/playlist/run": ("playlist", run_playlist)}
+                    "/api/playlist/run": ("playlist", run_playlist),
+                    "/api/playlist/dry-run": ("playlist dry run", playlist_dry_run),
+                    "/api/playlist/audit": ("playlist audit", playlist_audit)}
             if self.path in jobs:
                 name, fn = jobs[self.path]
                 return self.send(200 if run_job(name, fn) else 409, {"ok": True, "job": name})
