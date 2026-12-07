@@ -134,6 +134,33 @@ class RunsTests(unittest.TestCase):
         self.assertEqual(rows[1]["mode"], "live"); self.assertEqual(rows[1]["posted"][0]["status"], "pending")
         self.assertEqual(rows[0]["decisions"], {"publish": 1})
 
+    def test_why_nothing_posted_derived_and_shortfall(self):
+        d = os.path.join(self.runs, "20261207T114435Z"); os.makedirs(d)
+        json.dump({"dry_run": False, "target": "prod", "posted": [], "topics_scouted": 3,
+                   "shortfall": {"nepal-news": {"requested": 1, "posted": 0, "reasons": [{"reason": "sources", "detail": "only 1 trusted source"}]}},
+                   "review": {"chained": True, "published": [{"slug": "a"}], "awaiting_owner": [{"slug": "b"}], "not_recommended": []}},
+                  open(os.path.join(d, "summary.json"), "w"))
+        json.dump({"dropped": [{"topic": "Flood aid", "reason": "fewer than min_sources independent allowlisted sources"}]},
+                  open(os.path.join(d, "gather.json"), "w"))
+        row = [r for r in PA.recent_runs(self.runs) if r["run"] == "20261207T114435Z"][0]
+        self.assertIn("1 topic(s) dropped", row["why"]); self.assertIn("Flood aid", row["why"])
+        self.assertEqual(row["shortfall"]["nepal-news"], {"requested": 1, "posted": 0, "reasons": ["only 1 trusted source"]})
+        sf = PA._shortfall({"shortfall": {"sports": {"requested": 1, "posted": 0, "reasons": [{"topic": "Cup", "reason": "sources", "detail": ""}]}}})
+        self.assertEqual(sf["sports"]["reasons"], ["Cup: sources"])
+        self.assertEqual(row["review"]["awaiting_owner"], ["b"]); self.assertTrue(row["review"]["chained"])
+        self.assertEqual(PA._review_block({"review": {"chained": True, "deferred": True, "note": "review deferred: login failed"}})["note"],
+                         "review deferred: login failed")
+        live_ok = [r for r in PA.recent_runs(self.runs) if r["run"] == "20261206T232838Z"][0]
+        self.assertEqual(live_ok["why"], "")   # posted something -> no explanation needed
+
+    def test_awaiting_owner_list_sanitized(self):
+        self.assertEqual(PA.awaiting_owner(self.runs), [])
+        json.dump([{"id": "x1", "title": "T" * 999, "slug": "s", "bucket": "awaiting_owner", "reason": "deaths topic", "extra": {"a": 1}},
+                   "junk", {"title": ["not", "a", "string"]}], open(os.path.join(self.runs, "awaiting_owner.json"), "w"))
+        rows = PA.awaiting_owner(self.runs)
+        self.assertEqual(len(rows), 2); self.assertEqual(len(rows[0]["title"]), 300)
+        self.assertNotIn("extra", rows[0]); self.assertEqual(rows[1]["title"], "")
+
     def test_traversal_blocked(self):
         ok = PA.safe_run_file(self.runs, "20261206T232838Z", "preview_a.html")
         self.assertTrue(ok and ok.endswith("preview_a.html"))

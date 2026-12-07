@@ -447,6 +447,67 @@ def _requested(s):
         return {k: n for k in CATEGORIES if k in cats}
     return None
 
+def _s(v, n=300):
+    """Plain short string for display (the page escapes it again)."""
+    return str(v)[:n] if isinstance(v, (str, int, float)) else ""
+
+def _why_nothing(d, s):
+    """Plain-English reason a LIVE run posted nothing: the pipeline's own why_nothing_posted, else derived from gather.json."""
+    if s.get("dry_run") or s.get("posted"):
+        return ""
+    if s.get("why_nothing_posted"):
+        return _s(s["why_nothing_posted"], 600)
+    g = _json(os.path.join(d, "gather.json")) or {}
+    dropped = [x for x in (g.get("dropped") or []) if isinstance(x, dict)]
+    if dropped:
+        return f"No post: {len(dropped)} topic(s) dropped - " + "; ".join(f"{_s(x.get('topic'), 80)}: {_s(x.get('reason'), 120)}" for x in dropped[:5])
+    if s.get("gate_refusals"):
+        return "No post: every draft was refused by a publish gate (see gate_refusals in summary.json)."
+    if not s.get("topics_scouted"):
+        return "No post: the scout found no matching topic."
+    return "No post: see summary.json."
+
+def _reason_text(r):
+    if not isinstance(r, dict):
+        return r
+    text = _s(r.get("detail"), 300) or _s(r.get("reason"), 300)
+    return f"{_s(r.get('topic'), 80)}: {text}" if _s(r.get("topic"), 80) else text
+
+def _shortfall(s):
+    out = {}
+    sf = s.get("shortfall")
+    if isinstance(sf, dict):
+        for cat, v in list(sf.items())[:6]:
+            if not isinstance(v, dict):
+                continue
+            out[_s(cat, 40)] = {"requested": v.get("requested") if isinstance(v.get("requested"), int) else None,
+                                "posted": v.get("posted") if isinstance(v.get("posted"), int) else None,
+                                "reasons": [_s(_reason_text(r), 300) for r in (v.get("reasons") or [])[:5]]}
+    return out
+
+def _review_block(s):
+    rv = s.get("review")
+    if not isinstance(rv, dict):
+        return None
+    lst = lambda k: [_s(x.get("slug") or x.get("title") or x.get("id"), 120) if isinstance(x, dict) else _s(x, 120) for x in (rv.get(k) or [])[:20]]
+    return {"chained": bool(rv.get("chained")), "deferred": bool(rv.get("deferred")), "note": _s(rv.get("note") or rv.get("reason"), 200),
+            "published": lst("published"),
+            "awaiting_owner": lst("awaiting_owner"), "not_recommended": lst("not_recommended")}
+
+def awaiting_owner(runs_dir, limit=50):
+    """Posts the reviewer left for the owner (runs/awaiting_owner.json, written by pipeline.review). Display only."""
+    data = _json(os.path.join(runs_dir, "awaiting_owner.json"))
+    items = data.get("articles", data.get("items")) if isinstance(data, dict) else data
+    rows = []
+    for a in (items if isinstance(items, list) else [])[:limit]:
+        if not isinstance(a, dict):
+            continue
+        slug = _s(a.get("slug"), 300)
+        rows.append({"id": _s(a.get("id") or a.get("article_id"), 64), "title": _s(a.get("title"), 300), "slug": slug,
+                     "bucket": _s(a.get("bucket"), 40), "reason": _s(a.get("reason") or a.get("owner_reason"), 600),
+                     "created": _s(a.get("created") or a.get("createdAt"), 40), "review_run": _s(a.get("review_run") or a.get("review_run_id"), 40)})
+    return rows
+
 def recent_runs(runs_dir, limit=10):
     if not os.path.isdir(runs_dir):
         return []
@@ -467,6 +528,7 @@ def recent_runs(runs_dir, limit=10):
             row.update({"kind": "review", "mode": r.get("mode") or "review", "target": r.get("target"), "cost": r.get("spent_usd"),
                         "exit": r.get("exit_code"),
                         "decisions": dict(collections.Counter(a.get("decision") for a in arts)),
+                        "buckets": dict(collections.Counter(a.get("bucket") for a in arts if a.get("bucket"))),
                         "articles": [{"id": a.get("id"), "slug": a.get("slug"), "decision": a.get("decision"),
                                  "outcome": _outcome(a, _report_only(r))} for a in arts]})
         else:
@@ -479,7 +541,8 @@ def recent_runs(runs_dir, limit=10):
                         "requested": _requested(s), "topics": _count(topics), "topic_titles": [i.get("topic") for i in s.get("images", []) if i.get("topic")],
                         "written": _count(s.get("articles_written")),
                         "posted": [{"id": x.get("id"), "slug": x.get("slug"), "status": x.get("status")} for x in s.get("posted", [])],
-                        "gate_refusals": _count(s.get("gate_refusals"))})
+                        "gate_refusals": _count(s.get("gate_refusals")),
+                        "why": _why_nothing(d, s), "shortfall": _shortfall(s), "review": _review_block(s)})
         if os.path.isfile(os.path.join(d, "report.md")):
             row["files"].append("report.md")
         rows.append(row)
@@ -511,5 +574,5 @@ def state(registry, runs_dir, task_status):
     cfg = _hooks["load"]("config.json", {})
     return {"jobs": {j: {"running": is_running(j), "saved": saved_settings(j), "task": task_status.get(j) if task_status else None,
                          "log": log_tail(runs_dir, j)} for j in NEWS_JOBS if j in registry},
-            "runs": recent_runs(runs_dir), "paused": bool(cfg.get("paused_tasks")),
+            "runs": recent_runs(runs_dir), "awaiting": awaiting_owner(runs_dir), "paused": bool(cfg.get("paused_tasks")),
             "briefs": list_briefs(registry, runs_dir), "categories": list(CATEGORIES), "per_category": [PER_CATEGORY_MIN, PER_CATEGORY_MAX]}

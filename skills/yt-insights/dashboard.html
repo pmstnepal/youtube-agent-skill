@@ -170,6 +170,13 @@ a { color: var(--pos); }
     <div class="scroll"><table id="b-list"></table></div>
   </section>
   <section class="card">
+    <h2>Waiting for your approval</h2>
+    <p class="meta">Bot posts the reviewer would not publish on its own: "worth publishing, needs your eye" or "not recommended".
+      Everything that passed all checks was published automatically. Approve, edit or delete on the site:
+      <a href="https://pmstusnepal.com/dashboard" target="_blank" rel="noopener">pmstusnepal.com/dashboard</a>.</p>
+    <div class="scroll"><table id="n-awaiting"></table></div>
+  </section>
+  <section class="card">
     <h2>Last 10 runs</h2>
     <div class="scroll"><table id="n-runs"></table></div>
   </section>
@@ -617,7 +624,26 @@ function renderNews() {
     N.runs.map(r => `<tr><td>${local(r.time)}</td><td>${r.kind}</td><td>${esc(r.mode)}</td><td>${esc(r.target)}</td><td>${r.requested ? Object.entries(r.requested).map(([k, v]) => esc(k) + " x" + v).join("<br>") : ""}</td><td>${r.topics ?? ""}</td><td>${r.written ?? ""}</td>
       <td>${(r.posted || []).map(p => `${esc(p.status)} <span class="meta">${esc(p.id || "")}<br>${esc(p.slug || "")}</span>`).join("<br>")}</td>
       <td>${r.gate_refusals ?? ""}</td><td>${r.articles && r.kind === "review" ? r.articles.map(x => `${esc(x.outcome || x.decision)} <span class="meta">${esc(x.slug || x.id || "")}</span>`).join("<br>") : ""}</td>
-      <td>${r.cost == null ? "" : "$" + Number(r.cost).toFixed(3)}</td><td>${r.files.map(f => link(r, f)).join(" ")}</td></tr>`).join("");
+      <td>${r.cost == null ? "" : "$" + Number(r.cost).toFixed(3)}</td><td>${r.files.map(f => link(r, f)).join(" ")}</td></tr>${runNote(r)}`).join("");
+  const AW = { awaiting_owner: "Needs your approval", not_recommended: "Not recommended" };
+  const aw = N.awaiting || [];
+  $("n-awaiting").innerHTML = aw.length ? `<tr><th>Status</th><th>Title</th><th>Why</th><th>Created</th></tr>` + aw.map(a => `<tr>
+      <td><span class="pill ${a.bucket === "not_recommended" ? "bad" : "warn"}">${esc(AW[a.bucket] || a.bucket || "held")}</span></td>
+      <td>${esc(a.title)}<br><span class="meta">${esc(a.slug)}</span></td><td>${esc(a.reason)}</td><td>${a.created ? esc(local(a.created)) : ""}</td></tr>`).join("")
+    : `<tr><td class="meta">Nothing waiting.</td></tr>`;
+}
+function runNote(r) {
+  const parts = [];
+  if (r.why) parts.push(`<b>Why nothing posted:</b> ${esc(r.why)}`);
+  for (const [c, v] of Object.entries(r.shortfall || {}))
+    if (v.posted !== v.requested || (v.reasons || []).length)
+      parts.push(`<b>${esc(c)}</b> ${v.posted ?? 0}/${v.requested ?? "?"} posted${(v.reasons || []).length ? ": " + v.reasons.map(esc).join("; ") : ""}`);
+  const rv = r.review;
+  if (rv) parts.push(rv.deferred ? `<b>Review:</b> deferred${rv.note ? " - " + esc(rv.note) : ""} - posts stay pending; run review later`
+    : !rv.chained ? `<b>Review:</b> not run${rv.note ? " (" + esc(rv.note) + ")" : ""}`
+    : `<b>Review:</b> ${rv.published.length} published, ${rv.awaiting_owner.length} waiting for you, ${rv.not_recommended.length} not recommended`);
+  if (r.buckets && Object.keys(r.buckets).length) parts.push(`<b>Buckets:</b> ${Object.entries(r.buckets).map(([k, v]) => esc(k) + " " + v).join(", ")}`);
+  return parts.length ? `<tr><td></td><td colspan="11" class="meta">${parts.join("<br>")}</td></tr>` : "";
 }
 // ---- My story
 const BN = { research: "Research online \u2014 needs 2 trusted sources", original: "My own information \u2014 written only from your notes; you are the source" };
