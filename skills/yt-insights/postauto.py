@@ -338,7 +338,7 @@ def trigger_ps(times=None, every_hours=None):
                 f"-RepetitionDuration (New-TimeSpan -Days 3650))")
     if not isinstance(times, list) or not 1 <= len(times) <= 6 or any(not isinstance(t, str) or not _TIME.fullmatch(t) for t in times):
         raise ValueError("times must be 1-6 values like 07:30")
-    return "@(" + ", ".join(f"New-ScheduledTaskTrigger -Daily -At '{t}'" for t in sorted(set(times))) + ")"
+    return "@(" + ", ".join(f"(New-ScheduledTaskTrigger -Daily -At '{t}')" for t in sorted(set(times))) + ")"
 
 def _task_args(registry, job, saved):
     j = registry[job]

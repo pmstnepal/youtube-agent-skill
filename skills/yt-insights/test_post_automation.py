@@ -95,7 +95,16 @@ class ArgTests(unittest.TestCase):
         for bad in (["25:00"], ["7:30"], ["07:30'; calc"], [], "07:30"):
             with self.assertRaises(ValueError):
                 PA.trigger_ps(times=bad)
-        self.assertIn("'07:30'", PA.trigger_ps(times=["07:30", "19:00"]))
+
+    def test_daily_trigger_powershell(self):
+        self.assertEqual(
+            PA.trigger_ps(times=["13:30", "07:30"]),
+            "@((New-ScheduledTaskTrigger -Daily -At '07:30'), (New-ScheduledTaskTrigger -Daily -At '13:30'))",
+        )
+        self.assertEqual(
+            PA.trigger_ps(times=["07:30"]),
+            "@((New-ScheduledTaskTrigger -Daily -At '07:30'))",
+        )
 
 
 class RegistryTests(unittest.TestCase):
