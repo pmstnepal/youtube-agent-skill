@@ -4,6 +4,7 @@ Everything that reaches a command line is an enum or an int validated here; no f
 Nothing in this module touches YouTube. insights.py wires in its own ps/register/load/save/log via configure().
 """
 import base64, collections, datetime as dt, json, os, re, shutil, subprocess, tempfile, threading, time
+import schedules
 
 CATEGORIES = ("entertainment", "nepal-news", "sports")          # site slugs, canonical order
 NEWS_MODES = ("dry", "live")
@@ -12,7 +13,6 @@ NEWS_JOBS = ("news-newsdesk", "news-review")
 LOG_LINES = 200
 RUN_ID = re.compile(r"(?:review_)?\d{8}T\d{6}Z")
 RUN_FILE = re.compile(r"preview_[A-Za-z0-9._-]{1,200}\.html|report\.md|review\.json|summary\.json")
-_TIME = re.compile(r"(?:[01]\d|2[0-3]):[0-5]\d")
 
 _hooks = {}                    # ps, register, load, save, log - set by insights.configure
 _procs = {}                    # job -> Popen; the no-concurrent-run lock
@@ -330,15 +330,12 @@ def safe_brief_image(registry, brief_id, name):
 
 # ---------------------------------------------------------------- schedules (Task Scheduler, current user, only when logged on)
 
-def trigger_ps(times=None, every_hours=None):
-    if every_hours is not None:
-        if isinstance(every_hours, bool) or not isinstance(every_hours, int) or not 1 <= every_hours <= 24:
-            raise ValueError("every_hours must be 1..24")
-        return (f"(New-ScheduledTaskTrigger -Once -At '00:00' -RepetitionInterval (New-TimeSpan -Hours {every_hours}) "
-                f"-RepetitionDuration (New-TimeSpan -Days 3650))")
-    if not isinstance(times, list) or not 1 <= len(times) <= 6 or any(not isinstance(t, str) or not _TIME.fullmatch(t) for t in times):
-        raise ValueError("times must be 1-6 values like 07:30")
-    return "@(" + ", ".join(f"(New-ScheduledTaskTrigger -Daily -At '{t}')" for t in sorted(set(times))) + ")"
+def trigger_ps(times=None, every_hours=None, days=None):
+    """Old helper, kept for callers; the model and the PowerShell now live in schedules.py."""
+    body = {"times": times if times is not None else [], "every_hours": every_hours}
+    if days:
+        body.update(freq="weekly", days=days)
+    return schedules.trigger_ps(schedules.clean(body))
 
 def _task_args(registry, job, saved):
     j = registry[job]
@@ -346,26 +343,23 @@ def _task_args(registry, job, saved):
     return '/c ""' + os.path.join(j["cwd"], j["command"]).replace("/", "\\") + '" ' + " ".join(flags) + '"'
 
 def save_schedule(registry, tasks, job, body):
-    """body: enabled, times | every_hours, params{counts, mode, confirm}. Returns the saved dict."""
+    """Validate the schedule and the params, point the task at the dry-run/live command, register the trigger,
+    enable or disable it, and keep the params. The trigger is always written (also when disabled) so the
+    caller's read-back from Task Scheduler shows what was saved. Returns the saved dict."""
     if job not in BUILDERS or job not in registry:
         raise ValueError("unknown job")
+    spec = schedules.clean(body)
     raw = body.get("params") or {}
-    params = BUILDERS[job][1](raw, confirmed=(job == "news-review" and not body.get("enabled")))
-    saved = {"enabled": bool(body.get("enabled")), "params": params,
-             "times": body.get("times") if body.get("every_hours") is None else None,
-             "every_hours": body.get("every_hours")}
+    params = BUILDERS[job][1](raw, confirmed=(job == "news-review" and not spec["enabled"]))
     name = registry[job]["task"]
-    if saved["enabled"]:
-        trig = trigger_ps(saved["times"], saved["every_hours"])
-        tasks[job] = (name, _task_args(registry, job, params), registry[job]["cwd"])
-        _hooks["register"](job, trig, exe="cmd.exe", limit="(New-TimeSpan -Hours 3)")
-        _hooks["ps"](f"Enable-ScheduledTask -TaskName '{name}' | Out-Null")
-    else:
-        _hooks["ps"](f"Disable-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue | Out-Null")
+    tasks[job] = (name, _task_args(registry, job, params), registry[job]["cwd"])
+    _hooks["register"](job, schedules.trigger_ps(spec), exe="cmd.exe", limit="(New-TimeSpan -Hours 3)")
+    _hooks["ps"](f"{'Enable' if spec['enabled'] else 'Disable'}-ScheduledTask -TaskName '{name}' | Out-Null")
+    saved = {**spec, "params": params}
     cfg = _hooks["load"]("config.json", {})
     cfg.setdefault("news", {})[job] = saved
     _hooks["save"]("config.json", cfg)
-    _hooks["log"](f"post automation: schedule {job} {'on' if saved['enabled'] else 'off'} mode={params.get('mode', '-')}")
+    _hooks["log"](f"post automation: schedule {job} {'on' if spec['enabled'] else 'off'} mode={params.get('mode', '-')}")
     return saved
 
 def saved_settings(job):

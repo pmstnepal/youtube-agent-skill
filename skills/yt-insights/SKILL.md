@@ -53,7 +53,7 @@ Safety rules: Dry run is the default. Live and Run review need a confirm dialog 
 (`LIVE` / `REVIEW`); saving a live or enabled review schedule needs the same. Arguments are an argv list built only from validated enums and ints (no shell, no free text).
 A job cannot be started while the same job runs. The server binds 127.0.0.1 only and rejects (403) any Host other than
 127.0.0.1/localhost:8765, and any non-GET without an exact local Origin (or Referer), the per-process `X-PMST-Token` (injected into the served page) and `Content-Type: application/json`.
-Tests: `python -W ignore -m unittest test_post_automation test_playlist_routes` (offline, nothing is launched).
+Tests: `python -W ignore -m unittest test_post_automation test_playlist_routes test_schedules` (offline, nothing is launched; Task Scheduler is faked).
 
 ## Scheduled jobs (Windows Task Scheduler, PC local time)
 
@@ -62,9 +62,16 @@ Tests: `python -W ignore -m unittest test_post_automation test_playlist_routes` 
 | PMST insights daily | 04:00 | collect (videos, analytics, peers, comment times, snapshots of Shorts < 72 h old) + apply approved proposals |
 | PMST insights weekly | Mon 07:00 | weekly report + new proposals |
 | PMST playlist automation | Wed + Sat 01:15 (= 12:00 NPT), changeable on the dashboard | `automation/main.py` playlist rebuild, ~2,700 units a run; runs before the 00:00 PT quota reset so it never squeezes upload batches |
+| PMST News Newsdesk / PMST News Review | set on the Post Automation tab | post-automation runs (see postautomation) |
+| PMST Search Console weekly | not installed yet (placeholder, Mon 08:00) | postautomation `tools/search_console_report.py`; not registered until that file and `run_search_console.bat` exist |
+
+Every job has one card on the dashboard with the same controls. "Current" is read back from Task Scheduler on every load (state,
+trigger in words, next run, last result). Save registers the trigger, enables or disables the task, reads it back and says
+"Saved" only when Task Scheduler shows what was asked; otherwise it shows the mismatch in red. Run now starts the task's own action
+(`Start-ScheduledTask`). The model is `schedules.py`; the job list and defaults are `automations.json`.
 
 All tasks run without a window (`pythonw`), are registered with "start on battery / don't stop on battery" (this is a laptop) and wake the
-PC from sleep; they do not run while it is shut down. `install-tasks` re-registers all of them.
+PC from sleep; they do not run while it is shut down. `install-tasks` re-registers the insights daily and weekly tasks with their defaults.
 
 ## Data - `data/insights/` (gitignored, JSON, hand-editable)
 

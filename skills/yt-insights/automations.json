@@ -1,10 +1,19 @@
 {
-  "_note": "Job registry for the dashboard. {HERE}, {ME} and {AUTOMATION} are filled in by insights.py. kind=youtube jobs run pythonw via Task Scheduler; kind=news jobs run a .bat from their cwd, with arguments built only from validated enums and ints (postauto.py).",
+  "_note": "Job registry for the dashboard. {HERE}, {ME} and {AUTOMATION} are filled in by insights.py. kind=youtube jobs run pythonw via Task Scheduler; kind=news jobs run a .bat from their cwd, with arguments built only from validated enums and ints (postauto.py); kind=report runs a .bat with no arguments and is not registered until every file in requires exists. default = the schedule used when nothing is saved and the task is not registered yet (freq daily|weekly|every; times are HH:MM, this PC's local time).",
   "jobs": {
-    "daily":    {"kind": "youtube", "task": "PMST insights daily",      "args": "\"{ME}\" daily",         "cwd": "{HERE}"},
-    "weekly":   {"kind": "youtube", "task": "PMST insights weekly",     "args": "\"{ME}\" report",       "cwd": "{HERE}"},
-    "playlist": {"kind": "youtube", "task": "PMST playlist automation", "args": "main.py --no-interactive", "cwd": "{AUTOMATION}"},
-    "news-newsdesk": {"kind": "news", "task": "PMST News Newsdesk", "cwd": "D:/pmst-services/postautomation", "command": "run_pipeline.bat"},
-    "news-review":   {"kind": "news", "task": "PMST News Review",   "cwd": "D:/pmst-services/postautomation", "command": "run_review.bat"}
+    "daily":    {"kind": "youtube", "label": "Insights: collect + apply (daily)", "task": "PMST insights daily", "args": "\"{ME}\" daily", "cwd": "{HERE}",
+                 "default": {"enabled": true, "freq": "daily", "times": ["04:00"]}},
+    "weekly":   {"kind": "youtube", "label": "Insights: weekly report", "task": "PMST insights weekly", "args": "\"{ME}\" report", "cwd": "{HERE}",
+                 "default": {"enabled": true, "freq": "weekly", "days": ["Monday"], "times": ["07:00"]}},
+    "playlist": {"kind": "youtube", "label": "Playlist automation", "task": "PMST playlist automation", "args": "main.py --no-interactive", "cwd": "{AUTOMATION}",
+                 "default": {"enabled": false, "freq": "weekly", "days": ["Wednesday", "Saturday"], "times": ["01:15"]}},
+    "news-newsdesk": {"kind": "news", "label": "Post automation: newsdesk", "task": "PMST News Newsdesk", "cwd": "D:/pmst-services/postautomation", "command": "run_pipeline.bat",
+                      "default": {"enabled": false, "freq": "daily", "times": ["07:30"]}},
+    "news-review":   {"kind": "news", "label": "Post automation: review", "task": "PMST News Review", "cwd": "D:/pmst-services/postautomation", "command": "run_review.bat",
+                      "default": {"enabled": false, "freq": "daily", "times": ["07:30"]}},
+    "search-console": {"kind": "report", "label": "Search Console weekly report", "task": "PMST Search Console weekly", "cwd": "D:/pmst-services/postautomation", "command": "run_search_console.bat",
+                       "requires": ["tools/search_console_report.py", "run_search_console.bat"],
+                       "note": "Placeholder. Not installed yet: postautomation tools/search_console_report.py and run_search_console.bat do not exist, so the task is not registered.",
+                       "default": {"enabled": false, "freq": "weekly", "days": ["Monday"], "times": ["08:00"]}}
   }
 }

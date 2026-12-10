@@ -94,6 +94,9 @@ input[type=text], input[type=number], select { font: inherit; padding: 5px 8px; 
   background: var(--surface); color: var(--text); }
 .hbar { display: grid; grid-template-columns: 50px 1fr 70px; gap: 4px 8px; align-items: center; font-size: 12px; }
 .hbar .b { height: 12px; border-radius: 0 4px 4px 0; background: var(--pos); }
+.sched { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 10px; }
+.sched .row { margin: 4px 0; }
+.sched-msg { margin: 8px 0 0; font-weight: 600; }
 a { color: var(--pos); }
 </style>
 </head>
@@ -116,6 +119,16 @@ a { color: var(--pos); }
   <div class="seg"><button data-view="yt" class="on">YouTube</button><button data-view="news">Post Automation</button></div>
 </nav>
 
+<main id="view-all">
+  <section class="card">
+    <div class="row" style="justify-content:space-between">
+      <div><h2>All scheduled jobs</h2>
+        <p class="sub">Read live from Windows Task Scheduler. Change a schedule in its card below; Save reads it back before it says "Saved".</p></div>
+    </div>
+    <div class="scroll"><table id="sched-summary"></table></div>
+  </section>
+</main>
+
 <main id="view-news" style="display:none">
   <section class="card">
     <div class="row" style="justify-content:space-between">
@@ -132,15 +145,20 @@ a { color: var(--pos); }
       <label><input type="radio" name="n-mode" value="live"> Live (pending posts)</label>
     </div>
     <div class="row" style="margin-top:10px"><button class="primary" id="n-run">Run newsdesk</button></div>
-    <h3>Schedule</h3><div id="n-sched-nd"></div>
+    <h3>Schedule</h3><div data-sched="news-newsdesk"></div>
     <h3>Log</h3><pre class="log" id="n-log-nd"></pre>
   </section>
   <section class="card span-6">
     <h2>Review <span id="n-rrun-pill" class="pill"></span></h2>
     <p class="sub">One flow: bot posts are fixed and published; real users' posts are published if qualified, otherwise only flagged (never edited).</p>
     <div class="row" style="margin-top:10px"><button class="primary" id="r-run">Run review</button></div>
-    <h3>Schedule</h3><div id="n-sched-rv"></div>
+    <h3>Schedule</h3><div data-sched="news-review"></div>
     <h3>Log</h3><pre class="log" id="n-log-rv"></pre>
+  </section>
+  <section class="card span-6">
+    <h2>Search Console report</h2>
+    <p class="sub">Weekly report from Google Search Console (postautomation tools/search_console_report.py). Not installed yet.</p>
+    <div data-sched="search-console"></div>
   </section>
   <section class="card">
     <h2>My story</h2>
@@ -288,13 +306,8 @@ a { color: var(--pos); }
       </div>
     </div>
     <div class="row" style="margin-bottom:10px">
-      <label class="switch"><input type="checkbox" id="pl-on"> Auto-run</label>
-      <select id="pl-freq"><option value="weekly">on these days</option><option value="daily">every day</option></select>
-      <span id="pl-days" class="row" style="gap:4px"></span>
-      <label>at <input type="text" id="pl-at" value="01:15" style="width:70px" pattern="\d{2}:\d{2}"></label>
-      <span class="meta">PC time</span>
-      <button id="b-pl-save">Save schedule</button>
     </div>
+    <div data-sched="playlist"></div>
     <p class="sub">Recommended: Wed + Sat at 01:15 PC time (12:00 NPT) - fresh playlists before the 18:45 Shorts, using the previous quota day so uploads are never squeezed. About 700 search units plus 50 per changed item.</p>
     <div id="pl-last" class="tiles" style="margin-bottom:10px"></div>
     <div id="pl-report" style="margin-bottom:10px"></div>
@@ -304,9 +317,10 @@ a { color: var(--pos); }
   <section class="card span-6">
     <div class="row" style="justify-content:space-between">
       <div><h2>Scheduled jobs</h2><p class="sub">Windows Task Scheduler, this PC's local time. The PC must be on or asleep (not shut down).</p></div>
-      <button id="b-install" title="Register daily 04:00 (collect + apply) and weekly Monday 07:00 (report)">Install insights jobs</button>
+      <button id="b-install" title="Register daily 04:00 (collect + apply) and weekly Monday 07:00 (report) with their default schedules">Install insights jobs</button>
     </div>
-    <div class="scroll"><table id="tasks"></table></div>
+    <div data-sched="daily"></div>
+    <div data-sched="weekly"></div>
     <h2 style="margin-top:16px">Job log</h2>
     <pre class="log" id="log"></pre>
   </section>
@@ -327,12 +341,12 @@ const ago = iso => { if (!iso) return "never"; const h = (Date.now() - new Date(
   return h < 1 ? `${Math.round(h * 60)} min ago` : h < 48 ? `${Math.round(h)} h ago` : `${Math.round(h / 24)} days ago`; };
 const slotName = (id) => { const s = (S?.config.slots || []).find(x => x.id === id); return s ? `${s.day} ${s.npt}` : (id || "other"); };
 
-async function api(path, body) {
+async function api(path, body, quiet) {
   let r;
   try { r = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-PMST-Token": document.querySelector('meta[name=pmst-token]').content }, body: JSON.stringify(body) }); }
   catch (e) { alert("The dashboard server has stopped (it shuts down after 30 idle minutes). Double-click the PMST Insights icon to start it again."); throw e; }
   const j = await r.json().catch(() => ({}));
-  if (!r.ok && r.status !== 409) alert(j.error || `Request failed (${r.status})`);
+  if (!r.ok && r.status !== 409 && !quiet) alert(j.error || `Request failed (${r.status})`);
   return j;
 }
 
@@ -481,26 +495,9 @@ async function renderReport(week) {
   $("recs").innerHTML = r ? r.recommendations.map(x => `<li>${esc(x)}</li>`).join("") : "";
 }
 
-const TASK_LABEL = { daily: "Insights: collect + apply (daily)", weekly: "Insights: weekly report", playlist: "Playlist automation" };
 const local = iso => iso ? new Date(iso).toLocaleString("en-US", { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
-function renderTasks() {
-  const t = S.tasks || {};
-  if (t.error) { $("tasks").innerHTML = `<tr><td class="meta">Could not read Task Scheduler: ${esc(t.error)}</td></tr>`; return; }
-  $("tasks").innerHTML = `<tr><th>Job</th><th>State</th><th>Next run</th><th>Last run</th><th>Result</th></tr>` +
-    Object.entries(TASK_LABEL).map(([k, label]) => { const r = t[k];
-      if (!r) return `<tr><td>${label}</td><td><span class="pill warn">not installed</span></td><td></td><td></td><td></td></tr>`;
-      const ok = r.result === 0, never = r.result === 267011;
-      return `<tr><td>${label}</td><td><span class="pill ${r.state === "Disabled" ? "warn" : "good"}">${esc(r.state)}</span></td><td>${local(r.next)}</td><td>${local(r.last)}</td>
-        <td>${never ? `<span class="meta">not run yet</span>` : `<span class="pill ${ok ? "good" : "bad"}">${ok ? "ok" : "code " + r.result}</span>`}</td></tr>`; }).join("");
-}
 function renderPlaylist() {
-  const p = S.playlist || {}, s = p.settings || {}, task = (S.tasks || {}).playlist;
-  $("pl-on").checked = !!s.enabled && !!task && task.state !== "Disabled";
-  const days = s.days || (s.day ? [s.day] : ["Wednesday", "Saturday"]);
-  $("pl-freq").value = s.freq || "weekly"; $("pl-at").value = s.at || "01:15";
-  $("pl-days").innerHTML = ["Monday","Tuesday","Wednesday","Thursday","Friday","Saturday","Sunday"].map(d =>
-    `<label class="pill"><input type="checkbox" value="${d}" ${days.includes(d) ? "checked" : ""}> ${d.slice(0, 3)}</label>`).join("");
-  $("pl-days").style.display = $("pl-freq").value === "weekly" ? "" : "none";
+  const p = S.playlist || {};
   const l = p.last;
   $("pl-last").innerHTML = l ? [["Last run", local(l.timestamp)], ["Videos added", fmt(l.total_videos_added)],
       ...Object.values(l.playlist_details || {}).map(d => [d.name, `${fmt(d.new_count)} videos`])]
@@ -566,8 +563,9 @@ $("pl-report").onclick = async e => {
 };
 
 function render() {
+  if (S.schedules) SCH = S.schedules;
   renderHeader(); renderTiles(); renderProps(); renderSettings(); renderSlots(); renderHeatmap();
-  renderUpcoming(); renderShorts(); renderAudience(); renderPeers(); renderChannels(); renderTasks(); renderPlaylist();
+  renderUpcoming(); renderShorts(); renderAudience(); renderPeers(); renderChannels(); renderPlaylist(); renderSched();
   $("rep-sel").innerHTML = S.reports.slice().reverse().map(w => `<option>${w}</option>`).join("");
   renderReport(); $("log").textContent = S.log.join("\n");
 }
@@ -583,25 +581,109 @@ function newsParams() {
   $("n-cats").querySelectorAll("input[type=checkbox]:checked").forEach(i => counts[i.value] = +$("n-cats").querySelector(`select[data-c="${i.value}"]`).value);
   return { counts, mode: val("n-mode") };
 }
-function schedHtml(k, j) {
-  const s = j.saved, t = j.task, p = s.params, pl = k === "nd"
-    ? `${Object.entries(p.counts || {}).map(([k, v]) => k + " x" + v).join(", ")} · ${p.mode === "live" ? "LIVE" : "dry run"}` : "review (no mode)";
-  return `<p class="meta">Task: ${t ? `<span class="pill ${t.state === "Disabled" ? "warn" : "good"}">${esc(t.state)}</span> next ${local(t.next)}, last ${local(t.last)}` : "not installed"}<br>Saved parameters for scheduled runs: ${esc(pl)}</p>
-   <div class="row"><label><input type="checkbox" id="s-${k}-on" ${s.enabled ? "checked" : ""}> Enabled</label>
-   <select id="s-${k}-kind"><option value="times" ${s.every_hours ? "" : "selected"}>daily at</option><option value="every" ${s.every_hours ? "selected" : ""}>every N hours</option></select>
-   <input type="text" id="s-${k}-times" value="${esc((s.times || []).join(", "))}" size="14" placeholder="07:30, 19:30">
-   <input type="number" id="s-${k}-hours" min="1" max="24" value="${s.every_hours || 6}" style="width:60px">
-   <button id="s-${k}-save">Save schedule (uses the form on the left/above)</button></div>`;
+// ---- Schedules: one card per job, the same controls for every job. "Current" is always read back from Task Scheduler.
+let SCH = [];                 // job views from the last /api/state or /api/news/state
+const SMSG = {};              // job -> {ok, text}: result of the last Save / Run now, shown on that job's card
+const DAY_NAMES = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+const NOT_RUN = 267011;       // Task Scheduler's "task has not run yet" code
+function statePill(v) {
+  if (!v.installed) return `<span class="pill warn">not installed yet</span>`;
+  if (!v.registered) return `<span class="pill">not registered</span>`;
+  return v.enabled ? `<span class="pill good">enabled</span>` : `<span class="pill">disabled</span>`;
 }
-async function saveSched(k) {
-  const every = $(`s-${k}-kind`).value === "every";
-  const params = k === "nd" ? newsParams() : {};
-  if (k === "nd" && params.mode === "live") { if (!confirm("Scheduled runs will publish pending posts to the live site with these parameters. Continue?")) return; params.confirm = "LIVE"; }
-  if (k === "rv" && $(`s-${k}-on`).checked) { if (!confirm("Scheduled review will publish bot posts and qualified user posts. Continue?")) return; params.confirm = "REVIEW"; }
-  const body = { enabled: $(`s-${k}-on`).checked, params };
-  if (every) body.every_hours = +$(`s-${k}-hours`).value; else body.times = $(`s-${k}-times`).value.split(",").map(x => x.trim()).filter(Boolean);
-  await api(`/api/news/schedule/${NJ[k]}`, body); loadNews();
+function resultPill(v) {
+  if (!v.registered || v.result == null) return `<span class="meta">–</span>`;
+  if (v.result === 0) return `<span class="pill good">ok</span>`;
+  if (v.result === NOT_RUN) return `<span class="meta">not run yet</span>`;
+  return `<span class="pill bad">code ${esc(v.result)}</span>`;
 }
+function newsSummary(v) {
+  const p = v.params || {};
+  return v.job === "news-newsdesk" ? `${Object.entries(p.counts || {}).map(([k, n]) => k + " x" + n).join(", ")} · ${p.mode === "live" ? "LIVE" : "dry run"}`
+    : "review (no mode)";
+}
+function schedCard(v) {
+  const f = v.form, dis = v.installed ? "" : "disabled", job = esc(v.job);
+  const days = DAY_NAMES.map(d => `<label class="pill"><input type="checkbox" data-f="day" value="${d}" ${f.days.includes(d) ? "checked" : ""} ${dis}> ${d.slice(0, 3)}</label>`).join(" ");
+  const opt = (val, label) => `<option value="${val}" ${f.freq === val ? "selected" : ""}>${label}</option>`;
+  const m = SMSG[v.job];
+  const msg = m ? `<p class="sched-msg" style="color:var(${m.ok ? "--good" : "--critical"})">${esc(m.text)}</p>` : "";
+  return `<div class="sched">
+    <p class="meta"><b>Current (Task Scheduler):</b> ${statePill(v)} ${esc(v.text)}<br>
+      next run ${esc(local(v.next))} · last run ${esc(local(v.last))} · last result ${resultPill(v)}</p>
+    ${!v.installed ? `<p class="meta">${esc(v.note)} Missing: ${v.missing.map(esc).join(", ")}. Nothing is registered until these exist.</p>` : ""}
+    ${v.params ? `<p class="meta">Parameters for scheduled runs: ${esc(newsSummary(v))}</p>` : ""}
+    <div class="row">
+      <label class="switch"><input type="checkbox" data-f="enabled" ${f.enabled ? "checked" : ""} ${dis}> Enabled</label>
+      <select data-f="freq" ${dis}>${opt("daily", "daily at")}${opt("weekly", "weekly on")}${opt("every", "every N hours")}</select>
+      <span data-f="days" class="row" style="gap:4px">${days}</span>
+      <label><span data-f="timelabel">at</span> <input type="text" data-f="times" value="${esc(f.times.join(", "))}" size="16" placeholder="07:30, 19:30" ${dis}></label>
+      <label data-f="hours">every <input type="number" data-f="every_hours" min="1" max="24" value="${esc(f.every_hours)}" style="width:60px" ${dis}> h</label>
+    </div>
+    <div class="row">
+      <button class="primary" data-sched-save="${job}" ${dis}>Save</button>
+      <button data-sched-run="${job}" ${v.installed && v.registered ? "" : "disabled"}>Run now</button>
+    </div>
+    ${msg}
+  </div>`;
+}
+function showFields(card) {
+  const freq = card.querySelector('[data-f="freq"]').value;
+  card.querySelector('[data-f="days"]').style.display = freq === "weekly" ? "" : "none";
+  card.querySelector('[data-f="hours"]').style.display = freq === "every" ? "" : "none";
+  card.querySelector('[data-f="timelabel"]').textContent = freq === "every" ? "from" : "at";
+}
+function renderSched() {
+  const rows = SCH || [];
+  $("sched-summary").innerHTML = `<tr><th>Job</th><th>State</th><th>Schedule</th><th>Next run</th><th>Last result</th></tr>` +
+    rows.map(v => `<tr><td>${esc(v.label)}</td><td>${statePill(v)}</td><td>${esc(v.text)}</td>
+      <td>${v.registered ? esc(local(v.next)) : "–"}</td><td>${resultPill(v)}</td></tr>`).join("");
+  document.querySelectorAll("[data-sched]").forEach(el => {
+    const v = rows.find(x => x.job === el.dataset.sched); if (!v) return;
+    const html = schedCard(v);
+    if (el.dataset.html !== html) {          // same data = same HTML: a half-edited form is left alone
+      el.innerHTML = html; el.dataset.html = html; showFields(el.querySelector(".sched"));
+    }
+  });
+}
+async function refreshSched() { await Promise.all([load(), loadNews()]); }
+async function schedSave(card) {
+  const job = card.querySelector("[data-sched-save]").dataset.schedSave;
+  const freq = card.querySelector('[data-f="freq"]').value;
+  const body = { enabled: card.querySelector('[data-f="enabled"]').checked, freq,
+    times: card.querySelector('[data-f="times"]').value.split(",").map(x => x.trim()).filter(Boolean) };
+  if (freq === "weekly") body.days = [...card.querySelectorAll('[data-f="day"]:checked')].map(i => i.value);
+  if (freq === "every") body.every_hours = +card.querySelector('[data-f="every_hours"]').value;
+  if (job === "news-newsdesk") {
+    const p = newsParams();
+    if (p.mode === "live") { if (!confirm("Scheduled runs will publish pending posts to the live site with these parameters. Continue?")) return; p.confirm = "LIVE"; }
+    body.params = p;
+  }
+  if (job === "news-review") {
+    body.params = {};
+    if (body.enabled) { if (!confirm("Scheduled review will publish bot posts and qualified user posts. Continue?")) return; body.params.confirm = "REVIEW"; }
+  }
+  const r = await api(`/api/schedule/${job}`, body, true);
+  if (r.error) SMSG[job] = { ok: false, text: r.error };
+  else if (r.ok) SMSG[job] = { ok: true, text: `Saved ✓ — Task Scheduler now: ${r.after.text}, next run ${local(r.after.next)}`
+      + (r.before && r.before.text !== r.after.text ? ` (was: ${r.before.text})` : "") };
+  else SMSG[job] = { ok: false, text: `Not applied: ${r.reason}. Task Scheduler now: ${r.after.text}` };
+  await refreshSched();
+}
+async function schedRun(job) {
+  const v = SCH.find(x => x.job === job) || { label: job };
+  if (!confirm(`Run "${v.label}" now? It starts the task's own action, the same as a scheduled run, so it can change the live channel or site.`)) return;
+  const r = await api(`/api/schedule/${job}/run`, {}, true);
+  SMSG[job] = { ok: !!r.ok, text: r.ok ? r.message : `Not started: ${r.error}` };
+  await refreshSched();
+}
+document.addEventListener("change", e => { if (e.target.matches('.sched [data-f="freq"]')) showFields(e.target.closest(".sched")); });
+document.addEventListener("click", e => {
+  const sv = e.target.closest("[data-sched-save]"), rn = e.target.closest("[data-sched-run]");
+  if (sv) schedSave(sv.closest(".sched"));
+  else if (rn) schedRun(rn.dataset.schedRun);
+});
+
 function nGate() { if (N) renderNews(); }
 function renderNews() {
   if (!N) return;
@@ -614,8 +696,6 @@ function renderNews() {
   for (const [k, id] of [["nd", "n-run-pill"], ["rv", "n-rrun-pill"]]) { const j = N.jobs[NJ[k]]; if (!j) continue;
     $(id).className = "pill " + (j.running ? "warn" : "good"); $(id).textContent = j.running ? "running" : "idle";
     $(k === "nd" ? "n-run" : "r-run").disabled = j.running || (k === "nd" && !Object.keys(newsParams().counts).length);
-    $(k === "nd" ? "n-sched-nd" : "n-sched-rv").innerHTML = schedHtml(k, j);
-    $(`s-${k}-save`).onclick = () => saveSched(k);
     $(k === "nd" ? "n-log-nd" : "n-log-rv").textContent = j.log.join("\n"); }
   $("n-pause-state").className = "pill " + (N.paused ? "warn" : "good"); $("n-pause-state").textContent = N.paused ? "tasks paused" : "tasks active";
   $("n-pause").textContent = N.paused ? "Resume PMST tasks" : "Pause all PMST tasks";
@@ -683,7 +763,7 @@ function renderBriefs() {
       <td>${(b.images || []).map(f => `<img src="/api/news/brief-image/${encodeURIComponent(b.id)}/${encodeURIComponent(f)}" style="height:32px">`).join(" ")}</td>
       <td>${b.run ? (b.files || []).map(f => link(b, f)).join(" ") + (b.files && b.files.length ? " " : "") + link(b, "summary.json") : ""}</td></tr>`).join("");
 }
-async function loadNews() { N = await api("/api/news/state"); renderNews(); renderBriefs(); if (N && Object.values(N.jobs).some(j => j.running)) setTimeout(loadNews, 4000); }
+async function loadNews() { N = await api("/api/news/state"); if (N.schedules) SCH = N.schedules; renderNews(); renderBriefs(); renderSched(); if (N && Object.values(N.jobs).some(j => j.running)) setTimeout(loadNews, 4000); }
 $("n-run").onclick = async () => { const p = newsParams();
   if (p.mode === "live") { if (!confirm(`LIVE: write and publish pending post(s): ${Object.entries(p.counts).map(([k, v]) => k + " x" + v).join(", ")} to the production site. Continue?`)) return; p.confirm = "LIVE"; }
   await api(`/api/news/run/${NJ.nd}`, p); setTimeout(loadNews, 800); };
@@ -717,10 +797,6 @@ $("rep-sel").onchange = e => renderReport(e.target.value);
 $("b-pl-run").onclick = async () => { if (confirm("Sync now changes both live playlists: new picks are added first, then items that no longer pass are removed. About 700 search units plus 50 per changed item. Continue?")) job("/api/playlist/run")(); };
 $("b-pl-dry").onclick = job("/api/playlist/dry-run");   // read-only
 $("b-pl-audit").onclick = job("/api/playlist/audit");   // read-only
-$("pl-freq").onchange = () => { $("pl-days").style.display = $("pl-freq").value === "weekly" ? "" : "none"; };
-const savePl = async () => { const days = [...$("pl-days").querySelectorAll("input:checked")].map(i => i.value);
-  await api("/api/playlist/schedule", { enabled: $("pl-on").checked, freq: $("pl-freq").value, at: $("pl-at").value, days }); load(); };
-$("b-pl-save").onclick = savePl; $("pl-on").onchange = savePl;
 $("b-install").onclick = async () => { await api("/api/tasks/install", {}); load(); };
 $("b-theme").onclick = () => { const r = document.documentElement, dark = r.dataset.theme ? r.dataset.theme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
   r.dataset.theme = dark ? "light" : "dark"; try { localStorage.setItem("pmst-theme", r.dataset.theme); } catch (e) {} };

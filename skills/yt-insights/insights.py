@@ -624,15 +624,17 @@ def report():
 PY = f"{AUTOMATION}/venv/Scripts/python.exe"
 PYW = f"{AUTOMATION}/venv/Scripts/pythonw.exe"     # no console window: scheduled jobs and the dashboard
 ME = os.path.join(HERE, "insights.py")
-# name: (task name, command line, working dir) - triggers are set in install_tasks / set_playlist_schedule.
-# The jobs come from automations.json (YouTube jobs unchanged, plus the post-automation news jobs).
+# name: (task name, command line, working dir) - every schedule goes through apply_schedule (schedules.py model).
+# The jobs come from automations.json (YouTube jobs, the post-automation news jobs, and report placeholders).
 sys.path.insert(0, HERE)
-import postauto
+import postauto, schedules
 REGISTRY = postauto.load_registry(os.path.join(HERE, "automations.json"), {"HERE": HERE, "ME": ME, "AUTOMATION": AUTOMATION})
 TASKS = {k: (j["task"], j["args"], j["cwd"]) for k, j in REGISTRY.items() if j["kind"] == "youtube"}
-for _k, _j in REGISTRY.items():          # news tasks: the real command line is built at save time from validated params
-    if _j["kind"] == "news":
+for _k, _j in REGISTRY.items():
+    if _j["kind"] == "news":             # news tasks: the real command line is built at save time from validated params
         TASKS[_k] = (_j["task"], "", _j["cwd"])
+    elif _j["kind"] == "report":         # report tasks: a .bat with no arguments
+        TASKS[_k] = (_j["task"], '/c ""' + os.path.join(_j["cwd"], _j["command"]).replace("/", "\\") + '"', _j["cwd"])
 NEWS_RUNS = os.path.join(REGISTRY["news-newsdesk"]["cwd"], "runs")
 
 def ps(script):
@@ -642,9 +644,12 @@ def ps(script):
         raise RuntimeError(r.stderr.strip()[:300])
     return r.stdout
 
-def register(key, trigger_ps, exe=PYW, limit="(New-TimeSpan -Hours 1)"):
-    """Battery flags: on a laptop Windows otherwise skips tasks on battery and kills them on unplug."""
+def register(key, trigger_ps, exe=None, limit=None):
+    """Register (or replace) a job's task with its action from TASKS. Battery flags: on a laptop Windows otherwise
+    skips tasks on battery and kills them on unplug."""
     name, args, wd = TASKS[key]
+    exe = exe or (PYW if REGISTRY[key]["kind"] == "youtube" else "cmd.exe")
+    limit = limit or ("(New-TimeSpan -Hours 1)" if exe == PYW else "(New-TimeSpan -Hours 3)")
     ps(f"""$a = New-ScheduledTaskAction -Execute '{exe}' -Argument '{args.replace("'", "''")}' -WorkingDirectory '{wd}'
 $s = New-ScheduledTaskSettingsSet -StartWhenAvailable -WakeToRun -ExecutionTimeLimit {limit} -MultipleInstances IgnoreNew `
   -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
@@ -654,10 +659,12 @@ postauto.configure(ps=lambda s: ps(s), register=lambda *a, **k: register(*a, **k
                    save=lambda *a: save(*a), log=lambda m: log(m))
 
 def install_tasks():
-    """The insights jobs, run without a window (pythonw). Times are this PC's local time."""
+    """The insights jobs (daily, weekly) with their default schedules, run without a window (pythonw)."""
     ps("Unregister-ScheduledTask -TaskName 'PMST insights track' -Confirm:$false -ErrorAction SilentlyContinue")  # retired: folded into collect
-    register("daily", "(New-ScheduledTaskTrigger -Daily -At '04:00')")
-    register("weekly", "(New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday -At '07:00')")
+    for job in ("daily", "weekly"):
+        r = apply_schedule(job, REGISTRY[job]["default"])
+        if not r["ok"]:
+            raise RuntimeError(f"{REGISTRY[job]['task']}: {r['reason']}")
     log("tasks: insights daily / weekly installed")
 
 # ---------------------------------------------------------------- dashboard launcher (desktop icon)
@@ -725,40 +732,122 @@ def daily():
     collect()
     apply()
 
+# ---- one generic schedule path for every job (Task Scheduler is always read back after a change)
+
+READ_TASKS = """$r = foreach ($n in @({names})) {{
+  $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
+  if (-not $t) {{ [pscustomobject]@{{ name = $n; registered = $false }} }}
+  else {{
+    $i = $t | Get-ScheduledTaskInfo -ErrorAction SilentlyContinue
+    [pscustomobject]@{{ name = $n; registered = $true; state = [string]$t.State;
+      next = if ($i -and $i.NextRunTime -and $i.NextRunTime.Year -gt 2000) {{ $i.NextRunTime.ToString('o') }} else {{ $null }};
+      last = if ($i -and $i.LastRunTime -and $i.LastRunTime.Year -gt 2000) {{ $i.LastRunTime.ToString('o') }} else {{ $null }};
+      result = if ($i) {{ $i.LastTaskResult }} else {{ $null }};
+      triggers = @($t.Triggers | ForEach-Object {{ [pscustomobject]@{{ cls = [string]$_.CimClass.CimClassName; at = [string]$_.StartBoundary;
+        days = [int]$_.DaysOfWeek; every = [string]$_.Repetition.Interval }} }}) }}
+  }}
+}}
+ConvertTo-Json -InputObject @($r) -Depth 5 -Compress"""
+
+def read_tasks(names):
+    """Live state of the named tasks from Task Scheduler: {name: view}. A task that is not registered is a view
+    with registered=False, never an error. Raises RuntimeError only if PowerShell itself fails."""
+    if not names:
+        return {}
+    rows = json.loads(ps(READ_TASKS.format(names=",".join(f"'{n}'" for n in names))) or "[]")
+    by = {r.get("name"): r for r in rows}
+    return {n: _view(by.get(n)) for n in names}
+
+def _view(row):
+    if not row or not row.get("registered"):
+        return {"registered": False, "enabled": False, "state": None, "next": None, "last": None, "result": None,
+                "text": "not registered", "spec": None}
+    spec = schedules.from_triggers(row.get("triggers") or [])
+    return {"registered": True, "enabled": row.get("state") != "Disabled", "state": row.get("state"),
+            "next": row.get("next"), "last": row.get("last"), "result": row.get("result"),
+            "text": schedules.describe(spec), "spec": spec}
+
+def _brief(v):
+    return {k: v.get(k) for k in ("registered", "enabled", "text", "next", "last", "result")}
+
 def task_info():
-    names = ",".join(f"'{t[0]}'" for t in TASKS.values())
+    """Live view of every job: {job: view}, or {"error": why} when Task Scheduler cannot be read (one PowerShell call)."""
     try:
-        out = ps(f"""$r = foreach ($n in @({names})) {{ $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
-  if ($t) {{ $i = $t | Get-ScheduledTaskInfo
-    [pscustomobject]@{{ name = $n; state = [string]$t.State; next = if ($i.NextRunTime) {{ $i.NextRunTime.ToString('o') }} else {{ $null }};
-      last = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 2000) {{ $i.LastRunTime.ToString('o') }} else {{ $null }}; result = $i.LastTaskResult }} }} }}
-ConvertTo-Json @($r) -Compress""")
-        rows = json.loads(out or "[]")
+        by = read_tasks([t[0] for t in TASKS.values()])
     except Exception as e:
         return {"error": str(e)}
-    by = {r["name"]: r for r in rows}
-    return {k: by.get(t[0]) for k, t in TASKS.items()}
+    return {k: by[t[0]] for k, t in TASKS.items()}
 
-WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+def missing_files(job):
+    """Files a job needs before its task may exist. A job whose files are missing is 'not installed yet'."""
+    j = REGISTRY[job]
+    return [f for f in j.get("requires", []) if not os.path.isfile(os.path.join(j["cwd"], f))]
 
-def set_playlist_schedule(enabled, freq="weekly", at="01:15", days=("Wednesday", "Saturday")):
-    """Auto-run for the playlist rebuild. ~2,700 quota units a run, so weekly on chosen days is the default:
-    Wed + Sat 01:15 PC time (12:00 NPT) - fresh playlists before the 18:45 NPT Shorts, and before the quota
-    day resets at 00:00 PT, so it never competes with upload batches."""
-    name = TASKS["playlist"][0]
-    days = [days] if isinstance(days, str) else list(days)
-    if not enabled:
-        ps(f"Disable-ScheduledTask -TaskName '{name}' -ErrorAction SilentlyContinue | Out-Null")
+def set_enabled(name, enabled):
+    ps(f"{'Enable' if enabled else 'Disable'}-ScheduledTask -TaskName '{name}' | Out-Null")
+
+def apply_schedule(job, body):
+    """Save one job's schedule: register the trigger (and the job's action), enable or disable the task, then read
+    the task back from Task Scheduler and compare. Returns {ok, reason, before, after}. ok=False means Task Scheduler
+    does not show what was asked; nothing is remembered as the saved schedule in that case.
+    Raises ValueError for bad input or a job that is not installed yet."""
+    if job not in REGISTRY:
+        raise ValueError("unknown job")
+    spec = schedules.clean(body)
+    missing = missing_files(job)
+    if missing:
+        raise ValueError("not installed yet: " + ", ".join(missing) + " missing")
+    name = TASKS[job][0]
+    before = read_tasks([name])[name]
+    if REGISTRY[job]["kind"] == "news":
+        postauto.save_schedule(REGISTRY, TASKS, job, body)          # validates params, registers, enables/disables
     else:
-        if not re.fullmatch(r"\d{2}:\d{2}", at) or not days or any(d not in WEEKDAYS for d in days):
-            raise ValueError("bad time or days")
-        trig = (f"New-ScheduledTaskTrigger -Daily -At '{at}'" if freq == "daily"
-                else f"New-ScheduledTaskTrigger -Weekly -DaysOfWeek {','.join(days)} -At '{at}'")
-        register("playlist", f"({trig})")
-        ps(f"Enable-ScheduledTask -TaskName '{name}' | Out-Null")
-    cfg = load("config.json", {}); cfg["playlist"] = {"enabled": enabled, "freq": freq, "at": at, "days": days}
-    save("config.json", cfg)
-    log(f"playlist automation: auto-run {'on, ' + freq + ' at ' + at + (' ' + '/'.join(days) if freq == 'weekly' else '') if enabled else 'off'}")
+        register(job, schedules.trigger_ps(spec))
+        set_enabled(name, spec["enabled"])
+    after = read_tasks([name])[name]
+    ok, reason = schedules.check(spec, after)
+    if ok:
+        cfg = load("config.json", {}); cfg.setdefault("schedules", {})[job] = spec; save("config.json", cfg)
+    log(f"schedule {job}: {'saved' if ok else 'NOT applied (' + reason + ')'} - {schedules.describe(spec)}")
+    return {"ok": ok, "job": job, "reason": reason, "before": _brief(before), "after": _brief(after)}
+
+def run_now(job):
+    """Start the job's own Task Scheduler action (same command a scheduled run uses)."""
+    if job not in REGISTRY:
+        raise ValueError("unknown job")
+    missing = missing_files(job)
+    if missing:
+        raise ValueError("not installed yet: " + ", ".join(missing) + " missing")
+    name = TASKS[job][0]
+    if not read_tasks([name])[name]["registered"]:
+        raise ValueError("not registered yet - save a schedule first")
+    ps(f"Start-ScheduledTask -TaskName '{name}'")
+    log(f"schedule {job}: started now from the dashboard")
+    return {"ok": True, "message": f"Started '{name}' in Task Scheduler (same action as a scheduled run)."}
+
+def schedule_view(job, t, err=None):
+    """What a job card shows: the live Task Scheduler values (t) and the form values to pre-fill."""
+    j = REGISTRY[job]
+    t = t or {}
+    missing = missing_files(job)
+    saved_all = config().get("schedules")
+    saved = saved_all.get(job) if isinstance(saved_all, dict) else None
+    base = saved or j.get("default") or {"enabled": False, "freq": "daily", "times": ["07:00"]}
+    registered = bool(t.get("registered"))
+    src = t["spec"] if registered and t.get("spec") and t["spec"]["freq"] != "custom" else base
+    form = {"enabled": bool(t.get("enabled")) if registered else bool(base.get("enabled")),
+            "freq": src.get("freq") or "daily", "times": list(src.get("times") or ["07:00"]),
+            "days": list(src.get("days") or []), "every_hours": src.get("every_hours") or 6}
+    text = t.get("text") if registered else ("unknown: Task Scheduler could not be read" if err else "not registered")
+    return {"job": job, "label": j.get("label") or j["task"], "task": j["task"], "kind": j["kind"],
+            "note": j.get("note", ""), "installed": not missing, "missing": missing, "registered": registered,
+            "enabled": bool(registered and t.get("enabled")), "text": text, "next": t.get("next"),
+            "last": t.get("last"), "result": t.get("result"), "form": form,
+            "params": postauto.saved_settings(job).get("params") if j["kind"] == "news" else None}
+
+def sched_list(tasks):
+    err = tasks.get("error") if isinstance(tasks, dict) else "no data"
+    return [schedule_view(job, None if err else (tasks or {}).get(job), err) for job in REGISTRY]
 
 def _run_main(args, timeout, label):
     """Run automation/main.py with an argv list (no shell). Returns stdout; raises RuntimeError with the
@@ -893,6 +982,7 @@ def run_job(name, fn):
 
 def state():
     cfg = config()
+    tasks = task_info()
     sc, hm = scores(cfg), heatmap()
     vids = load("videos.json", {})
     upcoming = sorted((v for v in vids.values() if v.get("publishAt") and v["privacy"] == "private"
@@ -910,13 +1000,15 @@ def state():
         "proposals": load("proposals.json", []), "analytics": load("analytics.json", {}),
         "peers": peers, "peer_publish": peer_pubs, "reports": reports,
         "report": load(f"reports/{reports[-1]}.json", None) if reports else None, "log": logtail,
-        "tasks": task_info(), "playlist": playlist_state(),
+        "tasks": tasks, "schedules": sched_list(tasks), "playlist": playlist_state(),
     }
 
 def news_state():
     tasks = task_info()
     status = {k: (tasks.get(k) if isinstance(tasks, dict) else None) for k in postauto.NEWS_JOBS}
-    return postauto.state(REGISTRY, NEWS_RUNS, status)
+    out = postauto.state(REGISTRY, NEWS_RUNS, status)
+    out["schedules"] = sched_list(tasks)
+    return out
 
 def serve(port=PORT):
     import time
@@ -998,15 +1090,18 @@ def serve(port=PORT):
                 return self.send(200, load(f"reports/{m.group(1)}.json", {}))
             self.send(404, {"error": "not found"})
 
-        def news_post(self, what, job, body):
-            if what == "run":
-                code, res = postauto.start(REGISTRY, job, body)
-                return self.send(code, res)
+        def news_post(self, job, body):
+            code, res = postauto.start(REGISTRY, job, body)
+            return self.send(code, res)
+
+        def schedule_post(self, job, body, run):
+            """Save (or Run now) one job's schedule. Save answers 200 with ok true/false (false = Task Scheduler does not
+            match after the change); bad input, a job not installed yet, or an unreadable task is 400."""
             try:
-                saved = postauto.save_schedule(REGISTRY, TASKS, job, body)
+                res = run_now(job) if run else apply_schedule(job, body)
             except Exception as e:
-                return self.send(400, {"error": str(e)})
-            self.send(200, {"ok": True, "saved": saved})
+                return self.send(400, {"error": str(e)[:300]})
+            self.send(200, res)
 
         def do_POST(self):
             try:
@@ -1027,9 +1122,14 @@ def serve(port=PORT):
                 return self.send(400, {"error": "bad json"})
             if not isinstance(body, dict):
                 return self.send(400, {"error": "bad json"})
-            m = re.fullmatch(r"/api/news/(run|schedule)/(news-newsdesk|news-review)", self.path)
+            m = re.fullmatch(r"/api/news/run/(news-newsdesk|news-review)", self.path)
             if m:
-                return self.news_post(m.group(1), m.group(2), body)
+                return self.news_post(m.group(1), body)
+            m = re.fullmatch(r"/api/(?:news/)?schedule/([a-z0-9-]+)(/run)?", self.path)   # /api/news/schedule/... kept for old callers
+            if m:
+                if m.group(1) not in REGISTRY:
+                    return self.send(404, {"error": "unknown job"})
+                return self.schedule_post(m.group(1), body, bool(m.group(2)))
             if self.path == "/api/news/brief":
                 try:
                     brief, run = postauto.save_brief(REGISTRY, body)
@@ -1097,13 +1197,11 @@ def serve(port=PORT):
                                       "uploads": it["contentDetails"]["relatedPlaylists"]["uploads"]})
                 save("channels.json", chans)
                 return self.send(200, {"ok": True})
-            if self.path == "/api/playlist/schedule":
-                try:
-                    set_playlist_schedule(bool(body.get("enabled")), body.get("freq", "weekly"), body.get("at", "01:15"),
-                                          body.get("days", ["Wednesday", "Saturday"]))
-                except Exception as e:
-                    return self.send(400, {"error": str(e)})
-                return self.send(200, {"ok": True})
+            if self.path == "/api/playlist/schedule":          # old form {enabled, freq, at, days}; kept for old callers
+                legacy = dict(body)
+                if "at" in legacy and "times" not in legacy:
+                    legacy["times"] = [legacy["at"]]
+                return self.schedule_post("playlist", legacy, False)
             if self.path == "/api/tasks/install":
                 try:
                     install_tasks()
