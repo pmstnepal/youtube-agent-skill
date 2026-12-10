@@ -14,6 +14,20 @@ spec.loader.exec_module(ins)
 PA = ins.postauto
 
 
+def setUpModule():
+    # no test in this file may reach the real PowerShell runner or write the real config.json
+    global _guards
+    _guards = [mock.patch.object(ins, "ps", mock.Mock(side_effect=AssertionError("real PowerShell in a test"))),
+               mock.patch.object(ins, "save", mock.Mock(side_effect=AssertionError("real config.json write in a test")))]
+    for g in _guards:
+        g.start()
+
+
+def tearDownModule():
+    for g in _guards:
+        g.stop()
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -222,6 +236,11 @@ class LockTests(unittest.TestCase):
 
 
 class ScheduleTests(unittest.TestCase):
+    def setUp(self):
+        # these tests replace the postauto hooks: put back whatever insights.py configured, afterwards
+        saved_hooks = dict(PA._hooks)
+        self.addCleanup(lambda: (PA._hooks.clear(), PA._hooks.update(saved_hooks)))
+
     def test_schedule_registers_dry_run_command_and_stores_params(self):
         saved, calls, cfg = {}, [], {}
         PA.configure(ps=lambda s: calls.append(s) or "", register=lambda key, trig, **k: calls.append((key, trig, k)),

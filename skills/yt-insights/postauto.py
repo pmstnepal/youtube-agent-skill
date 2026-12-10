@@ -17,6 +17,7 @@ RUN_FILE = re.compile(r"preview_[A-Za-z0-9._-]{1,200}\.html|report\.md|review\.j
 _hooks = {}                    # ps, register, load, save, log - set by insights.configure
 _procs = {}                    # job -> Popen; the no-concurrent-run lock
 _lock = threading.Lock()
+CONFIG_LOCK = threading.Lock()  # config.json read-modify-write (schedules, pause). Never nested: callers take it, release it, then call on.
 
 def configure(**hooks):
     _hooks.update(hooks)
@@ -342,6 +343,31 @@ def _task_args(registry, job, saved):
     flags = BUILDERS[job][0](saved, confirmed=True)       # confirm was checked when the schedule was saved
     return '/c ""' + os.path.join(j["cwd"], j["command"]).replace("/", "\\") + '" ' + " ".join(flags) + '"'
 
+def set_task_enabled(name, want):
+    """Enable or disable one task with the pause rule. While PMST tasks are paused (paused_tasks not empty), a task
+    wanted enabled stays disabled and is remembered in paused_tasks, so Resume enables it; a task wanted disabled is
+    forgotten there, so Resume never re-enables it. Returns the state applied (True = enabled)."""
+    with CONFIG_LOCK:
+        cfg = _hooks["load"]("config.json", {})
+        before = set(cfg.get("paused_tasks") or [])
+        paused = set(before)
+        if want and paused:
+            eff = False
+            paused.add(name)
+        else:
+            eff = bool(want)
+            paused.discard(name)
+        _hooks["ps"](f"{'Enable' if eff else 'Disable'}-ScheduledTask -TaskName '{name}' "
+                     f"{'' if eff else '-ErrorAction SilentlyContinue '}| Out-Null")
+        if paused != before:                          # write config.json only when the pause list really changed
+            cfg["paused_tasks"] = sorted(paused)
+            _hooks["save"]("config.json", cfg)
+    return eff
+
+def paused_names():
+    with CONFIG_LOCK:
+        return set(_hooks["load"]("config.json", {}).get("paused_tasks") or [])
+
 def save_schedule(registry, tasks, job, body):
     """Validate the schedule and the params, point the task at the dry-run/live command, register the trigger,
     enable or disable it, and keep the params. The trigger is always written (also when disabled) so the
@@ -352,13 +378,15 @@ def save_schedule(registry, tasks, job, body):
     raw = body.get("params") or {}
     params = BUILDERS[job][1](raw, confirmed=(job == "news-review" and not spec["enabled"]))
     name = registry[job]["task"]
-    tasks[job] = (name, _task_args(registry, job, params), registry[job]["cwd"])
-    _hooks["register"](job, schedules.trigger_ps(spec), exe="cmd.exe", limit="(New-TimeSpan -Hours 3)")
-    _hooks["ps"](f"{'Enable' if spec['enabled'] else 'Disable'}-ScheduledTask -TaskName '{name}' | Out-Null")
+    args, cwd = _task_args(registry, job, params), registry[job]["cwd"]
+    _hooks["register"](job, schedules.trigger_ps(spec), exe="cmd.exe", limit="(New-TimeSpan -Hours 3)", args=args, wd=cwd)
+    tasks[job] = (name, args, cwd)                # only after a successful register
+    set_task_enabled(name, spec["enabled"])
     saved = {**spec, "params": params}
-    cfg = _hooks["load"]("config.json", {})
-    cfg.setdefault("news", {})[job] = saved
-    _hooks["save"]("config.json", cfg)
+    with CONFIG_LOCK:
+        cfg = _hooks["load"]("config.json", {})
+        cfg.setdefault("news", {})[job] = saved
+        _hooks["save"]("config.json", cfg)
     _hooks["log"](f"post automation: schedule {job} {'on' if spec['enabled'] else 'off'} mode={params.get('mode', '-')}")
     return saved
 
@@ -373,6 +401,10 @@ def saved_settings(job):
 
 def pause_all(task_names, paused):
     """paused=True: disable every enabled PMST task and remember which; False: re-enable exactly those."""
+    with CONFIG_LOCK:
+        return _pause_all(task_names, paused)
+
+def _pause_all(task_names, paused):
     cfg = _hooks["load"]("config.json", {})
     if paused:
         names = ",".join(f"'{n}'" for n in task_names)

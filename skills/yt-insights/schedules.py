@@ -60,23 +60,43 @@ def trigger_ps(spec):
     return "@(" + ", ".join(parts) + ")"
 
 
+def _hhmm(at):
+    """'2026-12-10T04:00:00' or '...T04:00:00-05:00' (a zone offset may follow) -> '04:00', else ''."""
+    m = re.search(r"T(\d{2}:\d{2})", str(at or ""))
+    return m.group(1) if m else ""
+
+def _every_hours(interval):
+    """Repetition.Interval as Task Scheduler writes it (PT6H, PT24H, P1D, PT1440M) -> whole hours, or None."""
+    text = str(interval or "")
+    m = re.fullmatch(r"PT(\d+)H", text)
+    if m:
+        return int(m.group(1))
+    m = re.fullmatch(r"P(\d+)D", text)
+    if m:
+        return 24 * int(m.group(1))
+    m = re.fullmatch(r"PT(\d+)M", text)
+    if m and int(m.group(1)) % 60 == 0:
+        return int(m.group(1)) // 60
+    return None
+
 def from_triggers(trigs):
-    """Spec (freq, times, days, every_hours) that a registered task's triggers describe. 'custom' if we cannot tell."""
+    """Spec (freq, times, days, every_hours) that a registered task's triggers describe. 'custom' whenever we cannot be
+    sure: mixed trigger kinds, a day or week interval other than 1, or a repetition we do not model."""
     if not trigs:
         return None
     classes = {t.get("cls") for t in trigs}
-    times = sorted({(t.get("at") or "")[11:16] for t in trigs if len((t.get("at") or "")) >= 16})
-    if classes == {"MSFT_TaskDailyTrigger"}:
+    times = sorted({_hhmm(t.get("at")) for t in trigs} - {""})
+    if classes == {"MSFT_TaskDailyTrigger"} and all(int(t.get("ivl") or 0) in (0, 1) for t in trigs):
         return {"freq": "daily", "times": times, "days": [], "every_hours": None}
-    if classes == {"MSFT_TaskWeeklyTrigger"}:
+    if classes == {"MSFT_TaskWeeklyTrigger"} and all(int(t.get("wk") or 0) in (0, 1) for t in trigs):
         mask = 0
         for t in trigs:
             mask |= int(t.get("days") or 0)
         return {"freq": "weekly", "times": times, "days": [d for d in DAYS if mask & DAY_BIT[d]], "every_hours": None}
     if classes == {"MSFT_TaskTimeTrigger"} and len(trigs) == 1:
-        m = re.fullmatch(r"PT(\d+)H", str(trigs[0].get("every") or ""))
-        if m:
-            return {"freq": "every", "times": times, "days": [], "every_hours": int(m.group(1))}
+        hours = _every_hours(trigs[0].get("every"))
+        if hours is not None:
+            return {"freq": "every", "times": times, "days": [], "every_hours": hours}
     return {"freq": "custom", "times": times, "days": [], "every_hours": None}
 
 
@@ -103,11 +123,13 @@ def _same(spec, got):
     return True
 
 
-def check(spec, view):
-    """view = a read-back task view (insights.read_tasks). (True, '') when Task Scheduler matches the request."""
+def check(spec, view, expect_enabled=None):
+    """view = a read-back task view (insights.read_tasks). (True, '') when Task Scheduler matches the request.
+    expect_enabled overrides spec['enabled'] (a task saved while PMST tasks are paused is expected disabled)."""
+    want = spec["enabled"] if expect_enabled is None else expect_enabled
     if not view or not view.get("registered"):
         return False, "the task is not registered in Task Scheduler"
-    if bool(view.get("enabled")) != spec["enabled"]:
+    if bool(view.get("enabled")) != want:
         return False, f"Task Scheduler shows it {'enabled' if view.get('enabled') else 'disabled'}"
     if not _same(spec, view.get("spec")):
         return False, f"Task Scheduler shows {view.get('text')}"

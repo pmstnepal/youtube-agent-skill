@@ -589,6 +589,7 @@ const NOT_RUN = 267011;       // Task Scheduler's "task has not run yet" code
 function statePill(v) {
   if (!v.installed) return `<span class="pill warn">not installed yet</span>`;
   if (!v.registered) return `<span class="pill">not registered</span>`;
+  if (v.paused) return `<span class="pill warn">paused</span>`;
   return v.enabled ? `<span class="pill good">enabled</span>` : `<span class="pill">disabled</span>`;
 }
 function resultPill(v) {
@@ -622,7 +623,9 @@ function schedCard(v) {
     </div>
     <div class="row">
       <button class="primary" data-sched-save="${job}" ${dis}>Save</button>
-      <button data-sched-run="${job}" ${v.installed && v.registered ? "" : "disabled"}>Run now</button>
+      <button data-sched-run="${job}" ${v.installed && v.registered && v.enabled ? "" : "disabled"}
+        title="${v.enabled ? "Start the task's own action now" : "Enable first, or use the direct run"}">Run now</button>
+      ${v.registered && !v.enabled ? `<span class="meta">Enable first, or use the direct run</span>` : ""}
     </div>
     ${msg}
   </div>`;
@@ -665,6 +668,7 @@ async function schedSave(card) {
   }
   const r = await api(`/api/schedule/${job}`, body, true);
   if (r.error) SMSG[job] = { ok: false, text: r.error };
+  else if (r.ok && r.paused) SMSG[job] = { ok: true, text: `Saved — paused; will run after Resume (trigger: ${r.after.text})` };
   else if (r.ok) SMSG[job] = { ok: true, text: `Saved ✓ — Task Scheduler now: ${r.after.text}, next run ${local(r.after.next)}`
       + (r.before && r.before.text !== r.after.text ? ` (was: ${r.before.text})` : "") };
   else SMSG[job] = { ok: false, text: `Not applied: ${r.reason}. Task Scheduler now: ${r.after.text}` };
