@@ -792,6 +792,8 @@ def apply_schedule(job, body):
     was asked. Raises ValueError for bad input or a job that is not installed yet."""
     if job not in REGISTRY:
         raise ValueError("unknown job")
+    if job in postauto.ALWAYS_ON_JOBS:
+        body = postauto.always_on_body(job, body)     # the review is always on: enabled, daily, exactly 3 times
     spec = schedules.clean(body)
     missing = missing_files(job)
     if missing:
@@ -817,6 +819,8 @@ def legacy_schedule(job, body):
     Enabling takes the old defaults: playlist = weekly on Wed + Sat at 01:15, a missing freq means weekly."""
     if not isinstance(body, dict):
         raise ValueError("expected a JSON object")
+    if job in postauto.ALWAYS_ON_JOBS and not body.get("enabled"):
+        raise ValueError("the news review is always on and cannot be disabled")
     if not body.get("enabled"):
         postauto.set_task_enabled(TASKS[job][0], False)
         return {"ok": True, "job": job, "paused": False, "saved": {"enabled": False}}
@@ -855,17 +859,20 @@ def schedule_view(job, t, err=None):
     saved_all = config().get("schedules")
     saved = saved_all.get(job) if isinstance(saved_all, dict) else None
     base = saved or j.get("default") or {"enabled": False, "freq": "daily", "times": ["07:00"]}
+    always_on = job in postauto.ALWAYS_ON_JOBS
     registered = bool(t.get("registered"))
-    paused = bool(registered and not t.get("enabled") and job_name_paused(j["task"]))
+    paused = bool(registered and not t.get("enabled") and job_name_paused(j["task"]) and not always_on)
     src = t["spec"] if registered and t.get("spec") and t["spec"]["freq"] != "custom" else base
-    form = {"enabled": (bool(t.get("enabled")) or paused) if registered else bool(base.get("enabled")),
+    if always_on:
+        src = postauto.always_on_form(src)               # shows 3 daily times, migrating old or live values
+    form = {"enabled": True if always_on else ((bool(t.get("enabled")) or paused) if registered else bool(base.get("enabled"))),
             "freq": src.get("freq") or "daily", "times": list(src.get("times") or ["07:00"]),
             "days": list(src.get("days") or []), "every_hours": src.get("every_hours") or 6}
     text = t.get("text") if registered else ("unknown: Task Scheduler could not be read" if err else "not registered")
     return {"job": job, "label": j.get("label") or j["task"], "task": j["task"], "kind": j["kind"],
             "note": j.get("note", ""), "installed": not missing, "missing": missing, "registered": registered,
             "enabled": bool(registered and t.get("enabled")), "paused": paused, "text": text, "next": t.get("next"),
-            "last": t.get("last"), "result": t.get("result"), "form": form,
+            "last": t.get("last"), "result": t.get("result"), "form": form, "always_on": always_on,
             "params": postauto.saved_settings(job).get("params") if j["kind"] == "news" else None}
 
 def job_name_paused(task_name):

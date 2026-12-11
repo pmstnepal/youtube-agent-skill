@@ -94,12 +94,15 @@ class ArgTests(unittest.TestCase):
         self.assertTrue(PA._report_only({"run_id": "r", "target": "prod", "mode": "report-only", "articles": arts}))
 
     def test_review_schedule_migration(self):
+        # an old disabled, one-time, enforce-era saved state is migrated: enabled, the 3 review times, no mode/confirm
         old = {"news": {"news-review": {"enabled": False, "params": {"mode": "enforce", "confirm": "ENFORCE"}, "times": ["07:30"], "every_hours": None}}}
         with mock.patch.dict(PA._hooks, {"load": lambda *a: old}):
-            self.assertEqual(PA.saved_settings("news-review")["params"], {})
+            s = PA.saved_settings("news-review")
+        self.assertTrue(s["enabled"]); self.assertEqual(s["params"], {})
+        self.assertEqual(s["times"], ["08:45", "12:45", "20:45"]); self.assertEqual(s["freq"], "daily")
         with mock.patch.dict(PA._hooks, {"load": lambda *a: {}}):
             s = PA.saved_settings("news-review")
-        self.assertFalse(s["enabled"]); self.assertEqual(s["params"], {})
+        self.assertTrue(s["enabled"]); self.assertEqual(s["params"], {})
 
     def test_trigger_validation(self):
         self.assertIn("-Hours 6", PA.trigger_ps(every_hours=6))
@@ -493,6 +496,143 @@ class SignInStateTests(unittest.TestCase):
                 open(fake, "w").close()
                 self.assertTrue(ins.state()["signed_in"])
 
+
+class AlwaysOnReviewTests(unittest.TestCase):
+    """The news review is always on (owner decision 2026-12-11): never disabled, never paused, exactly 3 daily times."""
+    REVIEW = "PMST News Review"
+    THREE = ["08:45", "12:45", "20:45"]
+
+    def setUp(self):
+        saved_hooks = dict(PA._hooks)
+        self.addCleanup(lambda: (PA._hooks.clear(), PA._hooks.update(saved_hooks)))
+        self.ps_calls, self.cfg, self.saves = [], {}, []
+        self.out = ""
+        PA.configure(ps=self._ps, register=lambda *a, **k: None, load=lambda n, d: self.cfg,
+                     save=lambda n, o: self.saves.append((n, o)), log=lambda m: None)
+
+    def _ps(self, script):
+        self.ps_calls.append(script)
+        return self.out
+
+    def disabled_calls(self, name=None):
+        return [c for c in self.ps_calls if "Disable-ScheduledTask" in c and (name is None or name in c)]
+
+    def test_registry_and_defaults(self):
+        self.assertIn(ins.REGISTRY["news-review"]["task"], PA.ALWAYS_ON_TASKS)
+        self.assertEqual(ins.REGISTRY["news-review"]["default"], {"enabled": True, "freq": "daily", "times": self.THREE})
+        self.assertEqual(list(PA.REVIEW_TIMES), self.THREE)
+        self.assertFalse(ins.REGISTRY["news-newsdesk"]["default"]["enabled"])       # newsdesk keeps its normal enable/disable
+        self.assertNotIn("news-newsdesk", PA.ALWAYS_ON_JOBS)
+
+    def test_set_task_enabled_never_disables_review(self):
+        self.assertTrue(PA.set_task_enabled(self.REVIEW, False))
+        self.assertTrue(PA.set_task_enabled(self.REVIEW, True))
+        self.assertEqual(self.disabled_calls(), [])
+        self.assertEqual(self.cfg.get("paused_tasks"), None)                        # and it is never recorded as paused
+        self.cfg["paused_tasks"] = ["PMST insights daily"]
+        self.assertTrue(PA.set_task_enabled(self.REVIEW, False))                    # even while other tasks are paused
+        self.assertEqual(self.disabled_calls(), [])
+        self.assertEqual(PA.paused_names(), {"PMST insights daily"})
+
+    def test_newsdesk_still_disables_normally(self):
+        self.assertFalse(PA.set_task_enabled("PMST News Newsdesk", False))
+        self.assertTrue(any("Disable-ScheduledTask -TaskName 'PMST News Newsdesk'" in c for c in self.ps_calls))
+
+    def test_pause_all_leaves_review_enabled(self):
+        self.out = "PMST insights daily\n"                                         # Task Scheduler disabled only the YouTube job
+        names = [t[0] for t in ins.TASKS.values()]
+        self.assertIn(self.REVIEW, names)
+        PA.pause_all(names, True)
+        self.assertEqual(self.cfg["paused_tasks"], ["PMST insights daily"])
+        self.assertNotIn(self.REVIEW, self.ps_calls[0])                             # the review is not in the disable list
+        self.assertEqual(self.disabled_calls(self.REVIEW), [])
+        self.ps_calls.clear()
+        PA.pause_all(names, False)                                                  # Resume
+        self.assertEqual(self.cfg["paused_tasks"], [])
+        self.assertTrue(all(self.REVIEW not in c for c in self.ps_calls))           # resume does not touch it either
+        self.assertTrue(any("Enable-ScheduledTask -TaskName 'PMST insights daily'" in c for c in self.ps_calls))
+
+    def test_pause_all_puts_back_a_review_paused_by_an_older_build(self):
+        self.cfg["paused_tasks"] = [self.REVIEW, "PMST playlist automation"]
+        PA.pause_all([t[0] for t in ins.TASKS.values()], True)
+        self.assertNotIn(self.REVIEW, self.cfg["paused_tasks"])
+        self.assertEqual(self.disabled_calls(self.REVIEW), [])
+        self.assertTrue(any("Enable-ScheduledTask -TaskName 'PMST News Review'" in c for c in self.ps_calls))
+
+    def test_save_forces_enabled_and_needs_confirm(self):
+        tasks = dict(ins.TASKS)
+        body = {"enabled": False, "freq": "daily", "times": self.THREE, "params": {"confirm": "REVIEW"}}
+        saved = PA.save_schedule(ins.REGISTRY, tasks, "news-review", body)
+        self.assertTrue(saved["enabled"]); self.assertEqual(saved["times"], self.THREE); self.assertEqual(saved["params"], {})
+        self.assertEqual(self.disabled_calls(), [])
+        self.assertTrue(any("Enable-ScheduledTask -TaskName 'PMST News Review'" in c for c in self.ps_calls))
+        self.assertEqual(self.cfg["news"]["news-review"]["enabled"], True)
+        with self.assertRaises(ValueError):                                          # the save still needs the explicit REVIEW confirm
+            PA.save_schedule(ins.REGISTRY, tasks, "news-review", {"times": self.THREE, "params": {}})
+
+    def test_saving_two_times_is_rejected(self):
+        tasks = dict(ins.TASKS)
+        for times in (["08:45", "12:45"], ["08:45", "12:45", "20:45", "22:00"], ["08:45", "08:45", "12:45"], ["08:45"], []):
+            with self.assertRaises(ValueError, msg=str(times)):
+                PA.save_schedule(ins.REGISTRY, tasks, "news-review", {"times": times, "params": {"confirm": "REVIEW"}})
+        self.assertEqual(self.ps_calls, [])                                          # nothing reached Task Scheduler
+        self.assertEqual(self.saves, [])
+
+    def test_review_is_daily_three_times_only(self):
+        for bad in ({"freq": "weekly", "days": ["Monday"]}, {"freq": "every", "every_hours": 6}, {"every_hours": 6}, {"days": ["Monday"]}):
+            body = {"times": self.THREE, **bad}
+            with self.assertRaises(ValueError, msg=str(bad)):
+                PA.always_on_body("news-review", body)
+        self.assertEqual(PA.always_on_body("news-review", {"enabled": False, "times": ["20:45", "08:45", "12:45"]}),
+                         {"enabled": True, "freq": "daily", "times": self.THREE, "days": [], "every_hours": None})
+        self.assertEqual(PA.always_on_body("news-review", {})["times"], self.THREE)  # no times sent: the defaults
+
+    def test_legacy_disable_is_refused(self):
+        with self.assertRaises(ValueError):
+            ins.legacy_schedule("news-review", {"enabled": False})
+        self.assertEqual(self.disabled_calls(), [])
+
+    def test_apply_schedule_saves_three_times_enabled(self):
+        view = {"registered": True, "enabled": True, "text": "Daily 08:45, 12:45, 20:45", "spec": {
+            "freq": "daily", "times": self.THREE, "days": [], "every_hours": None}, "next": None, "last": None, "result": None}
+        with mock.patch.object(ins, "read_tasks", return_value={self.REVIEW: view}), \
+             mock.patch.object(ins, "load", return_value={}), mock.patch.object(ins, "save") as save, mock.patch.object(ins, "log"), \
+             mock.patch.object(ins, "register"):
+            res = ins.apply_schedule("news-review", {"enabled": False, "freq": "daily", "times": ["20:45", "08:45", "12:45"],
+                                                     "params": {"confirm": "REVIEW"}})
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.disabled_calls(), [])
+        save.assert_called()
+
+    def test_apply_schedule_refuses_two_times_before_touching_tasks(self):
+        with mock.patch.object(ins, "read_tasks") as rt, mock.patch.object(ins, "register") as reg:
+            with self.assertRaises(ValueError):
+                ins.apply_schedule("news-review", {"enabled": True, "freq": "daily", "times": ["08:45", "12:45"],
+                                                   "params": {"confirm": "REVIEW"}})
+        rt.assert_not_called(); reg.assert_not_called()
+
+    def test_old_disabled_saved_schedule_shows_as_always_on(self):
+        self.cfg = {"schedules": {"news-review": {"enabled": False, "freq": "daily", "times": ["07:30"]}}}
+        with mock.patch.object(ins, "config", return_value=self.cfg), \
+             mock.patch.object(ins, "job_name_paused", return_value=False):
+            card = ins.schedule_view("news-review", None)
+        self.assertTrue(card["always_on"]); self.assertTrue(card["form"]["enabled"])
+        self.assertEqual(card["form"]["times"], self.THREE); self.assertEqual(card["form"]["freq"], "daily")
+        self.assertFalse(card["paused"])
+
+    def test_review_card_never_reports_paused(self):
+        self.cfg = {}
+        t = {"registered": True, "enabled": True, "text": "Daily 08:45, 12:45, 20:45", "spec": {
+            "freq": "daily", "times": self.THREE, "days": [], "every_hours": None}}
+        with mock.patch.object(ins, "config", return_value=self.cfg), \
+             mock.patch.object(ins, "job_name_paused", return_value=True):
+            card = ins.schedule_view("news-review", t)
+        self.assertFalse(card["paused"]); self.assertTrue(card["enabled"]); self.assertEqual(card["form"]["times"], self.THREE)
+
+    def test_newsdesk_card_keeps_its_switch(self):
+        with mock.patch.object(ins, "config", return_value={}):
+            card = ins.schedule_view("news-newsdesk", None)
+        self.assertFalse(card["always_on"]); self.assertFalse(card["form"]["enabled"])
 
 if __name__ == "__main__":
     unittest.main()

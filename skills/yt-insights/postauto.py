@@ -10,6 +10,11 @@ CATEGORIES = ("entertainment", "nepal-news", "sports")          # site slugs, ca
 NEWS_MODES = ("dry", "live")
 PER_CATEGORY_MIN, PER_CATEGORY_MAX = 1, 5
 NEWS_JOBS = ("news-newsdesk", "news-review")
+# The reviewer is always on (owner decision 2026-12-11): it is never disabled, never held by Pause-all, and always runs
+# daily at exactly these 3 local times. ALWAYS_ON_TASKS must equal automations.json's task name (test_post_automation checks).
+ALWAYS_ON_JOBS = ("news-review",)
+ALWAYS_ON_TASKS = ("PMST News Review",)
+REVIEW_TIMES = ("08:45", "12:45", "20:45")
 LOG_LINES = 200
 RUN_ID = re.compile(r"(?:review_)?\d{8}T\d{6}Z")
 RUN_FILE = re.compile(r"preview_[A-Za-z0-9._-]{1,200}\.html|report\.md|review\.json|summary\.json")
@@ -343,15 +348,47 @@ def _task_args(registry, job, saved):
     flags = BUILDERS[job][0](saved, confirmed=True)       # confirm was checked when the schedule was saved
     return '/c ""' + os.path.join(j["cwd"], j["command"]).replace("/", "\\") + '" ' + " ".join(flags) + '"'
 
+def always_on_body(job, body):
+    """Schedule request for an always-on job (news-review): enabled is forced on, freq is daily, and it keeps exactly
+    3 distinct daily times (default REVIEW_TIMES when none are sent). Anything else is rejected, never saved."""
+    if not isinstance(body, dict):
+        raise ValueError("expected a JSON object")
+    if body.get("freq", "daily") != "daily" or body.get("every_hours") is not None or body.get("days"):
+        raise ValueError("the review is always on and runs daily at 3 times; freq, days and every_hours cannot be changed")
+    times = body.get("times")
+    if times is None:
+        times = list(REVIEW_TIMES)
+    if not isinstance(times, list) or not all(isinstance(t, str) for t in times):
+        raise ValueError("the review needs exactly 3 times like 08:45, 12:45, 20:45")
+    if len(times) != 3 or len(set(times)) != 3:
+        raise ValueError("the review runs at exactly 3 daily times (default 08:45, 12:45, 20:45); send 3 different times")
+    return {**body, "enabled": True, "freq": "daily", "times": sorted(times), "days": [], "every_hours": None}
+
+def always_on_form(spec):
+    """Saved or live settings of an always-on job, shown as the review runs them: enabled, daily, 3 valid times.
+    Old state (disabled, one time, 'every N hours') is migrated to the default 3 times and enabled."""
+    try:
+        s = always_on_body("news-review", {"times": (spec or {}).get("times") or list(REVIEW_TIMES)})
+        s = schedules.clean(s)
+        if s["freq"] != "daily" or len(s["times"]) != 3:
+            raise ValueError("not 3 daily times")
+    except ValueError:
+        s = schedules.clean({"enabled": True, "freq": "daily", "times": list(REVIEW_TIMES)})
+    return {"enabled": True, "freq": "daily", "times": s["times"], "days": [], "every_hours": None}
+
 def set_task_enabled(name, want):
     """Enable or disable one task with the pause rule. While PMST tasks are paused (paused_tasks not empty), a task
     wanted enabled stays disabled and is remembered in paused_tasks, so Resume enables it; a task wanted disabled is
-    forgotten there, so Resume never re-enables it. Returns the state applied (True = enabled)."""
+    forgotten there, so Resume never re-enables it. Returns the state applied (True = enabled).
+    An always-on task (the news review) is always enabled, whatever is asked, and is never held by a pause."""
     with CONFIG_LOCK:
         cfg = _hooks["load"]("config.json", {})
         before = set(cfg.get("paused_tasks") or [])
         paused = set(before)
-        if want and paused:
+        if name in ALWAYS_ON_TASKS:
+            eff = True
+            paused.discard(name)
+        elif want and paused:
             eff = False
             paused.add(name)
         else:
@@ -374,9 +411,13 @@ def save_schedule(registry, tasks, job, body):
     caller's read-back from Task Scheduler shows what was saved. Returns the saved dict."""
     if job not in BUILDERS or job not in registry:
         raise ValueError("unknown job")
+    if job in ALWAYS_ON_JOBS:
+        body = always_on_body(job, body)              # always enabled, daily, exactly 3 times
     spec = schedules.clean(body)
     raw = body.get("params") or {}
-    params = BUILDERS[job][1](raw, confirmed=(job == "news-review" and not spec["enabled"]))
+    # Saving still needs confirm: REVIEW in params (the save is what changes live behaviour). Only the task's own run is
+    # confirmed=True, because the command line is built from the saved, already-confirmed settings.
+    params = BUILDERS[job][1](raw, confirmed=False)
     name = registry[job]["task"]
     args, cwd = _task_args(registry, job, params), registry[job]["cwd"]
     _hooks["register"](job, schedules.trigger_ps(spec), exe="cmd.exe", limit="(New-TimeSpan -Hours 3)", args=args, wd=cwd)
@@ -392,11 +433,15 @@ def save_schedule(registry, tasks, job, body):
 
 def saved_settings(job):
     s = _hooks["load"]("config.json", {}).get("news", {}).get(job)
+    if job in ALWAYS_ON_JOBS:
+        # migrate old saved state: enabled is always True, times are the 3 review times, old mode/confirm params are dropped
+        params = {}
+        if s and isinstance(s.get("params"), dict):
+            params = {k: v for k, v in s["params"].items() if k not in ("mode", "confirm")}
+        return {**always_on_form(s), "params": params}
     if s:
-        if job == "news-review" and isinstance(s.get("params"), dict):
-            s = {**s, "params": {k: v for k, v in s["params"].items() if k not in ("mode", "confirm")}}   # migrate: drop old advisory/enforce
         return s
-    default = {} if job == "news-review" else {"counts": {"entertainment": 1, "nepal-news": 1, "sports": 1}, "mode": "dry"}
+    default = {"counts": {"entertainment": 1, "nepal-news": 1, "sports": 1}, "mode": "dry"}
     return {"enabled": False, "params": default, "times": ["07:30"], "every_hours": None}
 
 def pause_all(task_names, paused):
@@ -406,19 +451,23 @@ def pause_all(task_names, paused):
 
 def _pause_all(task_names, paused):
     cfg = _hooks["load"]("config.json", {})
+    own = [n for n in task_names if n not in ALWAYS_ON_TASKS]     # the always-on review task is never paused or resumed
+    held = set(cfg.get("paused_tasks") or [])
+    for n in sorted(held & set(ALWAYS_ON_TASKS)):                 # an older build may have paused it: put it back on
+        _hooks["ps"](f"Enable-ScheduledTask -TaskName '{n}' | Out-Null")
+        held.discard(n)
     if paused:
-        names = ",".join(f"'{n}'" for n in task_names)
+        names = ",".join(f"'{n}'" for n in own)
         out = _hooks["ps"](f"""foreach ($n in @({names})) {{ $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue
   if ($t -and [string]$t.State -ne 'Disabled') {{ Disable-ScheduledTask -TaskName $n | Out-Null; $n }} }}""")
-        was = [l.strip() for l in out.splitlines() if l.strip() in task_names]
-        cfg["paused_tasks"] = sorted(set(cfg.get("paused_tasks", [])) | set(was))
+        held |= {l.strip() for l in out.splitlines() if l.strip() in own}
     else:
-        for n in cfg.get("paused_tasks", []):
-            if n in task_names:
-                _hooks["ps"](f"Enable-ScheduledTask -TaskName '{n}' | Out-Null")
-        cfg["paused_tasks"] = []
+        for n in sorted(held & set(own)):
+            _hooks["ps"](f"Enable-ScheduledTask -TaskName '{n}' | Out-Null")
+        held = set()
+    cfg["paused_tasks"] = sorted(held)
     _hooks["save"]("config.json", cfg)
-    _hooks["log"](f"post automation: all PMST tasks {'paused' if paused else 'resumed'}")
+    _hooks["log"](f"post automation: all PMST tasks {'paused' if paused else 'resumed'} (review stays on)")
     return cfg["paused_tasks"]
 
 # ---------------------------------------------------------------- status (read-only)

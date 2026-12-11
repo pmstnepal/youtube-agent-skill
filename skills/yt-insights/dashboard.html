@@ -150,7 +150,7 @@ a { color: var(--pos); }
   </section>
   <section class="card span-6">
     <h2>Review <span id="n-rrun-pill" class="pill"></span></h2>
-    <p class="sub">One flow: bot posts are fixed and published; real users' posts are published if qualified, otherwise only flagged (never edited).</p>
+    <p class="sub">One flow: bot posts are fixed and published; real users' posts are published if qualified, otherwise only flagged (never edited). Always on: 08:45, 12:45 and 20:45 local time.</p>
     <div class="row" style="margin-top:10px"><button class="primary" id="r-run">Run review</button></div>
     <h3>Schedule</h3><div data-sched="news-review"></div>
     <h3>Log</h3><pre class="log" id="n-log-rv"></pre>
@@ -589,6 +589,8 @@ const NOT_RUN = 267011;       // Task Scheduler's "task has not run yet" code
 function statePill(v) {
   if (!v.installed) return `<span class="pill warn">not installed yet</span>`;
   if (!v.registered) return `<span class="pill">not registered</span>`;
+  if (v.always_on) return v.enabled ? `<span class="pill good">always on</span>`
+    : `<span class="pill bad">disabled in Task Scheduler (Save to turn it back on)</span>`;
   if (v.paused) return `<span class="pill warn">paused</span>`;
   return v.enabled ? `<span class="pill good">enabled</span>` : `<span class="pill">disabled</span>`;
 }
@@ -609,6 +611,25 @@ function schedCard(v) {
   const opt = (val, label) => `<option value="${val}" ${f.freq === val ? "selected" : ""}>${label}</option>`;
   const m = SMSG[v.job];
   const msg = m ? `<p class="sched-msg" style="color:var(${m.ok ? "--good" : "--critical"})">${esc(m.text)}</p>` : "";
+  if (v.always_on) return `<div class="sched">
+    <p class="meta"><b>Current (Task Scheduler):</b> ${statePill(v)} ${esc(v.text)}<br>
+      next run ${esc(local(v.next))} · last run ${esc(local(v.last))} · last result ${resultPill(v)}</p>
+    <p class="meta">Always on: the review runs every day at the times below and cannot be switched off. Pause all PMST tasks does not stop it.</p>
+    ${!v.installed ? `<p class="meta">${esc(v.note)} Missing: ${v.missing.map(esc).join(", ")}. Nothing is registered until these exist.</p>` : ""}
+    <div class="row">
+      <input type="hidden" data-f="freq" value="daily">
+      <span class="meta">Every day at</span>
+      <label><span data-f="timelabel">at</span> <input type="text" data-f="times" value="${esc(f.times.join(", "))}" size="20" placeholder="08:45, 12:45, 20:45" ${dis}></label>
+      <span class="meta">exactly 3 times</span>
+    </div>
+    <div class="row">
+      <button class="primary" data-sched-save="${job}" ${dis}>Save times</button>
+      <button data-sched-run="${job}" ${v.installed && v.registered && v.enabled ? "" : "disabled"}
+        title="${v.enabled ? "Start the task's own action now" : "Save first to turn the task back on"}">Run now</button>
+      ${v.registered && !v.enabled ? `<span class="meta">Save to turn it back on</span>` : ""}
+    </div>
+    ${msg}
+  </div>`;
   return `<div class="sched">
     <p class="meta"><b>Current (Task Scheduler):</b> ${statePill(v)} ${esc(v.text)}<br>
       next run ${esc(local(v.next))} · last run ${esc(local(v.last))} · last result ${resultPill(v)}</p>
@@ -632,9 +653,9 @@ function schedCard(v) {
 }
 function showFields(card) {
   const freq = card.querySelector('[data-f="freq"]').value;
-  card.querySelector('[data-f="days"]').style.display = freq === "weekly" ? "" : "none";
-  card.querySelector('[data-f="hours"]').style.display = freq === "every" ? "" : "none";
-  card.querySelector('[data-f="timelabel"]').textContent = freq === "every" ? "from" : "at";
+  const show = (k, on) => { const el = card.querySelector(`[data-f="${k}"]`); if (el) el.style.display = on ? "" : "none"; };
+  show("days", freq === "weekly"); show("hours", freq === "every");        // the always-on review card has neither
+  const tl = card.querySelector('[data-f="timelabel"]'); if (tl) tl.textContent = freq === "every" ? "from" : "at";
 }
 function renderSched() {
   const rows = SCH || [];
@@ -653,7 +674,8 @@ async function refreshSched() { await Promise.all([load(), loadNews()]); }
 async function schedSave(card) {
   const job = card.querySelector("[data-sched-save]").dataset.schedSave;
   const freq = card.querySelector('[data-f="freq"]').value;
-  const body = { enabled: card.querySelector('[data-f="enabled"]').checked, freq,
+  const en = card.querySelector('[data-f="enabled"]');          // the always-on review has no switch: always enabled
+  const body = { enabled: en ? en.checked : true, freq,
     times: card.querySelector('[data-f="times"]').value.split(",").map(x => x.trim()).filter(Boolean) };
   if (freq === "weekly") body.days = [...card.querySelectorAll('[data-f="day"]:checked')].map(i => i.value);
   if (freq === "every") body.every_hours = +card.querySelector('[data-f="every_hours"]').value;
@@ -662,9 +684,9 @@ async function schedSave(card) {
     if (p.mode === "live") { if (!confirm("Scheduled runs will publish pending posts to the live site with these parameters. Continue?")) return; p.confirm = "LIVE"; }
     body.params = p;
   }
-  if (job === "news-review") {
-    body.params = {};
-    if (body.enabled) { if (!confirm("Scheduled review will publish bot posts and qualified user posts. Continue?")) return; body.params.confirm = "REVIEW"; }
+  if (job === "news-review") {                                  // always on: every save needs the explicit REVIEW confirm
+    if (!confirm("The review runs every day at these times and publishes bot posts and qualified user posts. Save?")) return;
+    body.params = { confirm: "REVIEW" };
   }
   const r = await api(`/api/schedule/${job}`, body, true);
   if (r.error) SMSG[job] = { ok: false, text: r.error };
@@ -775,7 +797,7 @@ $("r-run").onclick = async () => { if (!confirm("Run review: fixes and publishes
   const p = { confirm: "REVIEW" };
   await api(`/api/news/run/${NJ.rv}`, p); setTimeout(loadNews, 800); };
 $("n-pause").onclick = async () => { const pause = !(N && N.paused);
-  if (pause && !confirm("Disable every PMST scheduled task (YouTube and news) until resumed?")) return;
+  if (pause && !confirm("Disable every PMST scheduled task (YouTube and news) until resumed? The news review stays on.")) return;
   await api("/api/news/pause", { paused: pause }); loadNews(); };
 $("n-refresh").onclick = loadNews;
 $("tabs").querySelectorAll("button").forEach(b => b.onclick = () => {
